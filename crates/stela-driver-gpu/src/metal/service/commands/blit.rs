@@ -184,6 +184,7 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 self.synchronize_texture(commands, id, slices, levels)?;
             }
         }
+        commands.flush_surface_writes();
         Ok(())
     }
 

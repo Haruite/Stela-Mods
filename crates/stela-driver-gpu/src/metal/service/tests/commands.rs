@@ -10,11 +10,13 @@ use crate::metal::{
     },
     service::wire::{
         self, ComputePipelineResponse, CounterSetCode, Empty, Handle, NewComputePipelineRequest,
-        NewCounterBufferRequest, Operation, RenderPipelineResponse, SamplerDescriptorRecord,
+        NewBufferTextureRequest, NewCounterBufferRequest, Operation, RegionRecord,
+        RenderPipelineResponse, SamplerDescriptorRecord,
         SamplerResponse, Status, TextureDescriptorRecord, TextureResponse, Value,
         commands::{
-            BeginCompute, BeginRender, BlitCode, ColorStoreActionOptions, CommandBufferCode,
-            ComputeCode, CopyBuffer, DepthStencilRecord, Dispatch, DrawPrimitives, FillBuffer,
+            BeginCompute, BeginRender, BlitCode, BufferLayoutRecord, ColorStoreActionOptions,
+            CommandBufferCode, ComputeCode, CopyBuffer, CopyBufferToTexture, CopyTextureToBuffer,
+            DepthStencilRecord, Dispatch, DrawPrimitives, FillBuffer,
             MappingRecord, Mode, PassAttachmentRecord, RenderCode, ResolveCounters, Resource,
             ResourceStateCode, SampleCounters, SetBuffer, SetBytes, SetPipeline, StageSampler,
             StencilRecord, SurfaceUse, UpdateMappings, ViewportRecord,
@@ -769,6 +771,200 @@ fn seed_reports_name_textures_only() {
             Status::Malformed,
         ]
     );
+}
+
+#[test]
+fn a_blit_refreshes_an_iosurface_alias_before_the_next_encoder() {
+    use crate::metal::{device::TextureId, pixel_format::PixelFormat};
+
+    let mut service = service();
+    let connection = connect(&mut service);
+    let backing = new_buffer(&mut service, connection, StorageMode::Shared);
+    let transfer = new_buffer(&mut service, connection, StorageMode::Shared);
+    let request = NewBufferTextureRequest {
+        buffer: backing,
+        descriptor: TextureDescriptorRecord {
+            pixel_format: PixelFormat::Bgra8Unorm.raw(),
+            ..texture(StorageMode::Shared)
+        },
+        bytes_per_row: 48,
+        ..Default::default()
+    };
+    let [writer, reader]: [TextureResponse; 2] = [(); 2].map(|()| {
+        call(
+            &mut service,
+            connection,
+            Operation::NewBufferTexture,
+            &request,
+            &mut Memory::default(),
+        )
+        .unwrap()
+    });
+    assert_ne!(writer.copied, 0);
+    assert_ne!(reader.copied, 0);
+    let [writer_image, reader_image] = [writer.handle, reader.handle].map(|handle| {
+        let texture = service.object::<TextureId>(connection, handle).unwrap();
+        service.device().texture_image(texture).unwrap()
+    });
+    let region = RegionRecord {
+        size: [8, 4, 1],
+        ..Default::default()
+    };
+    let buffer = BufferLayoutRecord {
+        buffer: transfer,
+        offset: 0,
+        bytes_per_row: 32,
+        bytes_per_image: 0,
+    };
+
+    let mut stream = Stream::default();
+    stream
+        .push(BlitCode::Begin.raw(), &Empty {}, &[])
+        .push(
+            BlitCode::CopyBufferToTexture.raw(),
+            &CopyBufferToTexture {
+                source: buffer,
+                texture: writer.handle,
+                region,
+                options: 0,
+            },
+            &[],
+        )
+        .end()
+        .push(BlitCode::Begin.raw(), &Empty {}, &[])
+        .push(
+            BlitCode::CopyTextureToBuffer.raw(),
+            &CopyTextureToBuffer {
+                texture: reader.handle,
+                region,
+                destination: buffer,
+                options: 0,
+            },
+            &[],
+        )
+        .end();
+    // Like the guest, report the shared storage after all encoder commands.
+    for object in [writer.handle, reader.handle] {
+        stream.push(
+            CommandBufferCode::SurfaceUse.raw(),
+            &SurfaceUse {
+                object,
+                surface: 7,
+                seed: 1,
+                buffer: 0,
+                flags: 0,
+            },
+            &[],
+        );
+    }
+    commit(&mut service, connection, &stream).unwrap();
+    let commands = submitted(&mut service);
+    let write_back = commands
+        .iter()
+        .position(|cmd| {
+            matches!(cmd, Command::CopyImageToBuffer { src, .. } if *src == writer_image)
+        })
+        .unwrap();
+    let read = commands
+        .iter()
+        .position(|cmd| {
+            matches!(cmd, Command::CopyImageToBuffer { src, .. } if *src == reader_image)
+        })
+        .unwrap();
+    assert!(write_back < read);
+    assert!(
+        commands[write_back + 1..read].iter().any(|cmd| {
+            matches!(cmd, Command::CopyBufferToImage { dst, .. } if *dst == reader_image)
+        })
+    );
+}
+
+#[test]
+fn a_blit_into_iosurface_rows_refreshes_the_texture_before_it_is_read() {
+    use crate::metal::{device::TextureId, pixel_format::PixelFormat};
+
+    let mut service = service();
+    let connection = connect(&mut service);
+    let backing = new_buffer(&mut service, connection, StorageMode::Shared);
+    let output = new_buffer(&mut service, connection, StorageMode::Shared);
+    let request = NewBufferTextureRequest {
+        buffer: backing,
+        descriptor: TextureDescriptorRecord {
+            pixel_format: PixelFormat::Bgra8Unorm.raw(),
+            ..texture(StorageMode::Shared)
+        },
+        bytes_per_row: 48,
+        ..Default::default()
+    };
+    let reader: TextureResponse = call(
+        &mut service,
+        connection,
+        Operation::NewBufferTexture,
+        &request,
+        &mut Memory::default(),
+    )
+    .unwrap();
+    assert_ne!(reader.copied, 0);
+    let reader_id = service.object::<TextureId>(connection, reader.handle).unwrap();
+    let image = service.device().texture_image(reader_id).unwrap();
+    let mut stream = Stream::default();
+    stream
+        .push(BlitCode::Begin.raw(), &Empty {}, &[])
+        .push(
+            BlitCode::FillBuffer.raw(),
+            &FillBuffer {
+                buffer: backing,
+                start: 0,
+                length: 48 * 4,
+                value: 0x35,
+            },
+            &[],
+        )
+        .push(
+            BlitCode::CopyTextureToBuffer.raw(),
+            &CopyTextureToBuffer {
+                texture: reader.handle,
+                region: RegionRecord {
+                    size: [8, 4, 1],
+                    ..Default::default()
+                },
+                destination: BufferLayoutRecord {
+                    buffer: output,
+                    offset: 0,
+                    bytes_per_row: 32,
+                    bytes_per_image: 0,
+                },
+                options: 0,
+            },
+            &[],
+        )
+        .end();
+    for (object, buffer) in [(backing, 1), (reader.handle, 0)] {
+        stream.push(
+            CommandBufferCode::SurfaceUse.raw(),
+            &SurfaceUse {
+                object,
+                surface: 7,
+                seed: 1,
+                buffer,
+                flags: 0,
+            },
+            &[],
+        );
+    }
+    commit(&mut service, connection, &stream).unwrap();
+    let commands = submitted(&mut service);
+    let fill = commands
+        .iter()
+        .position(|cmd| matches!(cmd, Command::FillBuffer { data: 0x3535_3535, .. }))
+        .unwrap();
+    let read = commands
+        .iter()
+        .position(|cmd| matches!(cmd, Command::CopyImageToBuffer { src, .. } if *src == image))
+        .unwrap();
+    assert!(commands[fill + 1..read].iter().any(|cmd| {
+        matches!(cmd, Command::CopyBufferToImage { dst, .. } if *dst == image)
+    }));
 }
 
 /// The host cost of replaying a compositor's command buffer, without a GPU:

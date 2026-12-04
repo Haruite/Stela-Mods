@@ -5816,20 +5816,21 @@ static NSUInteger xr10_cpu_facts(Case *c, IOSurfaceRef s, NSData *points, NSUInt
 	return first + n * 2;
 }
 
-/* Reads `t` at each point into `probes` from probe `first` on, in a command
- * buffer of its own: bound to the kernel, or only through an argument buffer
+/* Reads `t` at each point into `probes` from probe `first` on, and submits
+ * the command buffer: bound to the kernel, or only through an argument buffer
  * that names it by its resource ID, resident through a residency set, which
  * names no texture to the command buffer. */
-static NSUInteger probe_points(Case *c, id<MTLCommandQueue> queue, id<MTLTexture> t, NSData *points, BOOL indirect,
-			       NSUInteger first)
+static NSUInteger probe_points(Case *c, id<MTLCommandBuffer> cb, id<MTLTexture> t, NSData *points, BOOL indirect,
+			       NSUInteger first, id<MTLFence> fence)
 {
 	NSUInteger n = points.length / 8;
 	id<MTLBuffer> at = [c.device newBufferWithBytes:points.bytes length:points.length options:MTLResourceStorageModeShared];
 	id<MTLBuffer> probes = c.buffers[@"probes"];
 	if ((first + n) * 16 > probes.length)
 		@throw failure(@"no room for probes %lu to %lu", (unsigned long)first, (unsigned long)(first + n));
-	id<MTLCommandBuffer> cb = [queue commandBuffer];
 	id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+	if (fence)
+		[e waitForFence:fence];
 	/* Kept until the command buffer completes. */
 	id residency = nil;
 	if (indirect) {
@@ -5863,10 +5864,10 @@ static NSUInteger probe_points(Case *c, id<MTLCommandQueue> queue, id<MTLTexture
 	return first + n;
 }
 
-/* Draws `color` over the left half of `viewport` ([x, y, w, h]) of `t`, which
- * the pass loads. */
-static void draw_rect(Case *c, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> p, id<MTLTexture> t,
-		      NSArray *viewport, NSArray *color)
+/* Encodes a draw of `color` over the left half of `viewport` ([x, y, w, h])
+ * of `t`, which the pass loads. The caller submits the buffer. */
+static id<MTLCommandBuffer> encode_rect(id<MTLCommandQueue> queue, id<MTLRenderPipelineState> p, id<MTLTexture> t,
+				       NSArray *viewport, NSArray *color, id<MTLFence> fence)
 {
 	MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
 	pass.colorAttachments[0].texture = t;
@@ -5881,8 +5882,10 @@ static void draw_rect(Case *c, id<MTLCommandQueue> queue, id<MTLRenderPipelineSt
 	[e setViewport:v];
 	[e setFragmentBytes:rgba length:sizeof rgba atIndex:0];
 	[e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	if (fence)
+		[e updateFence:fence afterStages:MTLRenderStageFragment];
 	[e endEncoding];
-	wait_for(cb, c.spec);
+	return cb;
 }
 
 /* Each reader of an RGB10A8_2P_XR10 surface sees what was last written to
@@ -5890,17 +5893,25 @@ static void draw_rect(Case *c, id<MTLCommandQueue> queue, id<MTLRenderPipelineSt
  * a rectangle drawn over it; the CPU reads the planes under a lock after each
  * (`facts`). Then its own kernel, a second texture over the surface that only
  * samples it, and another process's texture read the points (`probes`). The
- * CPU writes the first point's texel under a lock, and a kernel reads the
- * texture only through an argument buffer and a residency set; a third
- * texture draws another rectangle, and the argument buffer reads again, and
- * the CPU once more. */
+ * CPU writes the first point's texel under a lock after encoding a
+ * transparent draw. That draw must preserve the updated texel. A kernel
+ * then reads the texture through an argument buffer and a residency set.
+ * A third texture draws another rectangle, then the first texture is read
+ * through the argument buffer in the same command buffer and in a later
+ * one. The CPU reads it once more. */
 static void host_xr10_readers(Case *c, id<MTLCommandQueue> queue, NSDictionary *h)
 {
 	size_t w = number(h, @"width", 1), height = number(h, @"height", 1);
 	NSData *points = reader_points(h);
 	NSError *error = nil;
-	id<MTLRenderPipelineState> p = host_render_pipeline(c, [MTLRenderPipelineDescriptor new], @"vert_left_half",
-							    @"frag_constant", 550, &error);
+	MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+	MTLRenderPipelineColorAttachmentDescriptor *blend = descriptor.colorAttachments[0];
+	blend.blendingEnabled = YES;
+	blend.sourceRGBBlendFactor = MTLBlendFactorOne;
+	blend.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+	blend.sourceAlphaBlendFactor = MTLBlendFactorOne;
+	blend.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+	id<MTLRenderPipelineState> p = host_render_pipeline(c, descriptor, @"vert_left_half", @"frag_constant", 550, &error);
 	if (!p)
 		@throw failure(@"readers pipeline: %@", error.localizedDescription);
 	IOSurfaceRef s = xr10_surface(w, height);
@@ -5921,13 +5932,13 @@ static void host_xr10_readers(Case *c, id<MTLCommandQueue> queue, NSDictionary *
 	wait_for(cb, c.spec);
 	NSUInteger fact = xr10_cpu_facts(c, s, points, 0);
 	/* A small rectangle: an encode of the drawn area alone. */
-	draw_rect(c, queue, p, t, h[@"rect"], h[@"rect_color"]);
+	wait_for(encode_rect(queue, p, t, h[@"rect"], h[@"rect_color"], nil), c.spec);
 	fact = xr10_cpu_facts(c, s, points, fact);
 
 	/* The GPU's readers. */
-	NSUInteger probe = probe_points(c, queue, t, points, NO, 0);
+	NSUInteger probe = probe_points(c, [queue commandBuffer], t, points, NO, 0, nil);
 	id<MTLTexture> sampled = surface_texture(c, s, 0, 550, MTLTextureUsageShaderRead);
-	probe = probe_points(c, queue, sampled, points, NO, probe);
+	probe = probe_points(c, [queue commandBuffer], sampled, points, NO, probe, nil);
 	NSXPCConnection *connection = [[NSXPCConnection alloc] initWithServiceName:share_service];
 	connection.remoteObjectInterface = [NSXPCInterface interfaceWithProtocol:@protocol(Sharer)];
 	[connection resume];
@@ -5957,21 +5968,29 @@ static void host_xr10_readers(Case *c, id<MTLCommandQueue> queue, NSDictionary *
 	memcpy((uint8_t *)c.buffers[@"probes"].contents + probe * 16, remote.bytes, remote.length);
 	probe += points.length / 8;
 
-	/* The CPU writes the first point's texel. */
+	/* The transparent draw covers the first point. The CPU writes its
+	 * texel before submission, so the draw must load the newer backdrop. */
 	uint32_t word = (uint32_t)number(h, @"cpu_word", 0);
 	uint8_t alpha = (uint8_t)number(h, @"cpu_alpha", 0);
 	const uint32_t *at = points.bytes;
+	id<MTLCommandBuffer> transparent = encode_rect(queue, p, t, @[@(at[0]), @(at[1]), @2, @1], @[@0, @0, @0, @0], nil);
 	IOSurfaceLock(s, 0, NULL);
 	uint8_t *color = IOSurfaceGetBaseAddressOfPlane(s, 0), *alphas = IOSurfaceGetBaseAddressOfPlane(s, 1);
 	memcpy(color + at[1] * IOSurfaceGetBytesPerRowOfPlane(s, 0) + at[0] * 4, &word, 4);
 	alphas[at[1] * IOSurfaceGetBytesPerRowOfPlane(s, 1) + at[0]] = alpha;
 	IOSurfaceUnlock(s, 0, NULL);
-	probe = probe_points(c, queue, t, points, YES, probe);
+	wait_for(transparent, c.spec);
+	probe = probe_points(c, [queue commandBuffer], t, points, YES, probe, nil);
 
-	/* Another texture over the surface draws a rectangle. */
+	/* The first texture samples the other texture's store within the same
+	 * buffer, ordered by a fence between the render and compute encoders. */
 	id<MTLTexture> other = surface_texture(c, s, 0, 550, rendered);
-	draw_rect(c, queue, p, other, h[@"other_rect"], h[@"other_color"]);
-	probe_points(c, queue, t, points, YES, probe);
+	id<MTLFence> fence = [c.device newFence];
+	if (!fence)
+		@throw failure(@"readers fence creation failed");
+	id<MTLCommandBuffer> alias = encode_rect(queue, p, other, h[@"other_rect"], h[@"other_color"], fence);
+	probe = probe_points(c, alias, t, points, YES, probe, fence);
+	probe_points(c, [queue commandBuffer], t, points, YES, probe, nil);
 	xr10_cpu_facts(c, s, points, fact);
 	CFRelease(s);
 }
@@ -5999,10 +6018,10 @@ static void host_two_plane_indirect(Case *c, id<MTLCommandQueue> queue, NSDictio
 	};
 	fill(fills[0]);
 	id<MTLTexture> t = surface_texture(c, s, 0, (MTLPixelFormat)number(h, @"format", 0), MTLTextureUsageShaderRead);
-	NSUInteger probe = probe_points(c, queue, t, points, NO, 0);
+	NSUInteger probe = probe_points(c, [queue commandBuffer], t, points, NO, 0, nil);
 	fill(fills[1]);
-	probe = probe_points(c, queue, t, points, YES, probe);
-	probe_points(c, queue, t, points, NO, probe);
+	probe = probe_points(c, [queue commandBuffer], t, points, YES, probe, nil);
+	probe_points(c, [queue commandBuffer], t, points, NO, probe, nil);
 	CFRelease(s);
 }
 

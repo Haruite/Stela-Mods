@@ -28,6 +28,19 @@ struct CompletionMarker {
     word: NonNull<AtomicU32>,
 }
 
+/// The marker's low 32 bits widened against the newest submitted serial.
+/// The barrier before its write covers earlier submissions. The marked
+/// submission itself still needs its timeline to signal.
+pub(super) fn completed_before_marker(submitted: u64, low: u32) -> Option<u64> {
+    let marked = (submitted & !0xffff_ffff) | u64::from(low);
+    let marked = if marked > submitted {
+        marked.checked_sub(1 << 32)?
+    } else {
+        marked
+    };
+    Some(marked.saturating_sub(1))
+}
+
 /// The marker's memory: host-coherent, preferably cached, as the host polls
 /// it and the GPU writes one word a submission.
 const MARKER_MEMORY: MemoryRequest = MemoryRequest {
@@ -439,11 +452,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.submitted
     }
 
-    /// The low 32 bits of the newest serial whose submission's work the GPU
-    /// finished, as the GPU wrote them after that work with every earlier
-    /// write made visible to the host: readable from any processor without
-    /// the driver, valid while this device lives. `None` without a marker or
-    /// once lost.
+    /// The low 32 bits of the serial the GPU wrote near the end of a
+    /// submission, after a barrier for earlier work. Readable from any
+    /// processor without the driver, valid while this device lives. The
+    /// write can be visible before that submission's timeline signals.
+    /// `None` without a marker or once lost.
     pub fn completion_word(&self) -> Option<NonNull<AtomicU32>> {
         self.marker
             .as_ref()
@@ -521,21 +534,18 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
     }
 
-    /// Whether no command buffer in flight may read what `release` frees.
-    /// One seen complete but not yet retired still counts: retiring reads
-    /// its mapped ranges.
-    fn frees(&self, release: &pins::Release) -> bool {
-        !self.queue.reads(release)
-    }
-
-    /// Whether `object`, which `release` released, may be destroyed now:
-    /// whole memory once no command buffer in flight may reach it
-    /// ([`queue::Queue::reaches_memory`]), anything else once none may read
-    /// it.
+    /// Keep allocations and shader resources alive through every submitted
+    /// reader. Argument buffers can reach buffers, texture views and samplers
+    /// without naming their handles in the command stream.
     fn frees_object(&self, release: &pins::Release, object: Object) -> bool {
         match object {
-            Object::Memory(_) => !self.queue.reaches_memory(release),
-            _ => self.frees(release),
+            Object::Memory(_)
+            | Object::Buffer(_)
+            | Object::BufferView(_)
+            | Object::Image(_)
+            | Object::ImageView(_)
+            | Object::Sampler(_) => !self.queue.reaches_memory(release),
+            _ => !self.queue.reads(release),
         }
     }
 
@@ -556,10 +566,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     fn defer_allocation(&mut self, object: Object, allocated: u64) {
-        if let Object::Memory(memory) = object {
-            self.book.release(memory, self.submitted);
-        }
         let release = self.release_now();
+        if let Object::Memory(memory) = object {
+            self.book.release(memory, release.serial);
+        }
         if !self.lost && self.frees_object(&release, object) {
             self.destroy_now(object);
             self.allocated -= allocated;

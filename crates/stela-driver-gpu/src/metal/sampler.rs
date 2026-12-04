@@ -3,7 +3,8 @@
 //! Metal samplers are independent of the texture's format, but a Vulkan
 //! border color is either float or integer. A sampler that can sample a
 //! nonzero border therefore has an integer twin that differs only in its
-//! border color; shaders sampling integer textures use the twin.
+//! border color; shaders sampling integer textures use the twin. XR planes
+//! use a second float sampler to interpolate their encoded border color.
 use super::{
     abi::{
         CompareFunction, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
@@ -126,7 +127,16 @@ pub struct SamplerPlan {
     pub float: SamplerInfo,
     /// The integer-border twin, present when the border is not zero.
     pub integer: Option<SamplerInfo>,
+    /// The opposite float border and its shader flags, when S or T uses one.
+    pub xr_border: Option<(SamplerInfo, u32)>,
 }
+
+/// Flags shared with `enum stela_air_xr_border`.
+const XR_BORDER_TRANSPARENT_BLACK: u32 = 1;
+const XR_BORDER_OPAQUE_BLACK: u32 = 2;
+const XR_BORDER_WHITE: u32 = 3;
+const XR_BORDER_MIN: u32 = 4;
+const XR_BORDER_MAX: u32 = 8;
 
 /// Vulkan's suggested emulation of unmipmapped sampling: nearest mip
 /// selection clamped below level 1 keeps the min/mag filter choice.
@@ -254,7 +264,37 @@ pub fn sampler(capabilities: &Capabilities, descriptor: &SamplerDescriptor) -> R
             border_color: border_color(color, true),
             ..float
         });
-    Ok(SamplerPlan { float, integer })
+    let xr_border = float.address_modes[..2]
+        .contains(&VkAddressMode::ClampToBorder)
+        .then(|| {
+            let color = match border.unwrap_or(SamplerBorderColor::TransparentBlack) {
+                SamplerBorderColor::TransparentBlack => XR_BORDER_TRANSPARENT_BLACK,
+                SamplerBorderColor::OpaqueBlack => XR_BORDER_OPAQUE_BLACK,
+                SamplerBorderColor::OpaqueWhite => XR_BORDER_WHITE,
+            };
+            let opposite = if color == XR_BORDER_WHITE {
+                BorderColor::FloatOpaqueBlack
+            } else {
+                BorderColor::FloatOpaqueWhite
+            };
+            let reduction = match descriptor.reduction_mode {
+                SamplerReductionMode::WeightedAverage => 0,
+                SamplerReductionMode::Minimum => XR_BORDER_MIN,
+                SamplerReductionMode::Maximum => XR_BORDER_MAX,
+            };
+            (
+                SamplerInfo {
+                    border_color: opposite,
+                    ..float
+                },
+                color | reduction,
+            )
+        });
+    Ok(SamplerPlan {
+        float,
+        integer,
+        xr_border,
+    })
 }
 
 const fn filter(filter: SamplerMinMagFilter) -> Filter {
@@ -393,6 +433,26 @@ mod tests {
             (plan.float.border_color, plan.integer),
             (BorderColor::FloatTransparentBlack, None)
         );
+
+        let (opposite, flags) = plan.xr_border.unwrap();
+        assert_eq!(opposite.border_color, BorderColor::FloatOpaqueWhite);
+        assert_eq!(flags, XR_BORDER_TRANSPARENT_BLACK);
+
+        let plan = sampler(&capabilities(), &descriptor).unwrap();
+        let (opposite, flags) = plan.xr_border.unwrap();
+        assert_eq!(opposite.border_color, BorderColor::FloatOpaqueBlack);
+        assert_eq!(flags, XR_BORDER_WHITE);
+        assert_eq!(
+            SamplerInfo {
+                border_color: plan.float.border_color,
+                ..opposite
+            },
+            plan.float
+        );
+        assert!(sampler(&capabilities(), &SamplerDescriptor::default())
+            .unwrap()
+            .xr_border
+            .is_none());
 
         let conflicting = SamplerDescriptor {
             address_modes: [

@@ -1083,10 +1083,16 @@ pub fn linear_texture(
         "bytesPerRow exceeds the row pitch range",
     )?;
 
-    // Linear tiling qualifies sampling (`C::LINEAR`), so a linear texture is
-    // written only when its usage says so.
+    // Core Animation writes its IOSurface render targets from compute
+    // kernels even when the descriptor only names rendering. Keep the
+    // effective storage usage for those targets, while sampled-only
+    // linear images still get just their requested usages.
     let mut usage = effective_usage(capabilities, descriptor)?;
-    if !descriptor.usage.is_empty() && !descriptor.usage.contains(TextureUsage::SHADER_WRITE) {
+    if !descriptor.usage.is_empty()
+        && !descriptor
+            .usage
+            .intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
+    {
         usage = usage.difference(TextureUsage::SHADER_WRITE);
     }
     let mut image = image_info(descriptor, description, realization, usage);

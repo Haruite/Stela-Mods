@@ -2287,8 +2287,12 @@ impl<D: Drm> Display<D> {
 
     /// The three scanout buffers as dma-bufs, for the GPU to compose into,
     /// where a request completes now; `None` elsewhere. The caller owns the
-    /// descriptors.
-    pub fn share_buffers(&mut self) -> Option<Result<[SharedBuffer; 3], Error>> {
+    /// descriptors returned on success. An incomplete export closes the
+    /// descriptors already made through `close`.
+    pub fn share_buffers(
+        &mut self,
+        mut close: impl FnMut(i32),
+    ) -> Option<Result<[SharedBuffer; 3], Error>> {
         if !self.drm.immediate() {
             return None;
         }
@@ -2298,16 +2302,19 @@ impl<D: Drm> Display<D> {
             pitch: 0,
             bytes: 0,
         }; 3];
-        for (out, buffer) in shared.iter_mut().zip(&self.buffers) {
+        for (index, buffer) in self.buffers.iter().enumerate() {
             let mut prime = PrimeHandle {
                 handle: buffer.handle,
                 flags: PRIME_FLAGS,
                 fd: -1,
             };
             if let Err(error) = call(&mut self.drm, PRIME_HANDLE_TO_FD, &mut prime) {
+                for buffer in shared.iter().filter(|buffer| buffer.fd >= 0) {
+                    close(buffer.fd);
+                }
                 return Some(Err(error));
             }
-            *out = SharedBuffer {
+            shared[index] = SharedBuffer {
                 framebuffer: buffer.framebuffer,
                 fd: prime.fd,
                 pitch: buffer.pitch,

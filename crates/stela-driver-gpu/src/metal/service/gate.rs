@@ -195,9 +195,17 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         };
         let reached = match polled {
             Ok(_) => self.device.completions(),
-            Err(_) => {
+            Err(error) => {
                 // A completion query that cannot be trusted must fail every
                 // waiter consistently, rather than merely waking it once.
+                if self.signaled != u64::MAX {
+                    self.refused.push(format!(
+                        "completion poll failed: {error:?}, observed_timeline={timeline:?} \
+                         submitted={} completed={}",
+                        self.device.submitted_serial(),
+                        self.device.completed_serial(),
+                    ));
+                }
                 self.device.mark_lost();
                 u64::MAX
             }

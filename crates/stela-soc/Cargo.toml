@@ -31,6 +31,8 @@ sha2 = { version = "0.10", default-features = false }
 # SEP root derivations and secret lifetime; both work without std.
 hmac = { version = "0.12", default-features = false }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+# Authenticated transport for the local password dialog.
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 # Stela-owned SEP system identity keys; constant-time no_std curve arithmetic.
 p256 = { version = "0.13.2", default-features = false, features = ["arithmetic", "ecdsa"] }
 p384 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }

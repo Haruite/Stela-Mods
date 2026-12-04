@@ -37,9 +37,10 @@
 //! request needs it.
 use super::super::Entropy;
 use super::super::observe::Journal;
+use super::context_data::{self, Access, Operation, PASSPHRASE_SLOT, Parameters, TRANSPORT_SEED};
 use super::environment::{Refused, Variables};
 use super::policy;
-use crate::Result;
+use crate::{Result, counter::FREQUENCY_HZ};
 use alloc::{format, string::String, vec, vec::Vec};
 use stela_contracts::refuse;
 use zeroize::Zeroizing;
@@ -68,11 +69,13 @@ const REMOVE_CREDENTIAL_BY_TYPE: u8 = 9;
 /// Also what `performSCRDInitialization` sends with no input: the level is
 /// the command head's byte 5 (`_ProcessRawCommand`+0x678).
 const SET_LOGGING_LEVEL: u8 = 10;
+const VERIFY_ACL_CONSTRAINT: u8 = 11;
 const HANDLE_EXISTS: u8 = 18;
 const EXTERNALIZE_CONTEXT: u8 = 19;
 const GET_SUPPORTED_VERSION: u8 = 22;
 const SET_ENVIRONMENT_VARIABLE: u8 = 24;
 const GET_ENVIRONMENT_VARIABLE: u8 = 25;
+const VERIFY_ACL_CONSTRAINT_FOR_OPERATION: u8 = 32;
 /// SetEnvironmentVariable with parameters: `ACMCmdRequest_
 /// SetEnvironmentVariableExtended`, the u32 variable, the u32 version
 /// [`EXTENDED_VERSION`], the u32 data length, 32 bytes of policy parameters
@@ -80,6 +83,8 @@ const GET_ENVIRONMENT_VARIABLE: u8 = 25;
 const SET_ENVIRONMENT_VARIABLE_EXTENDED: u8 = 44;
 const CONTEXT_CREATE_WITH_TRACKING: u8 = 36;
 const HANDLE_EXISTS_WITH_TRACKING: u8 = 37;
+const CONTEXT_SET_DATA: u8 = 40;
+const CONTEXT_GET_DATA: u8 = 41;
 const CONTEXT_CREATE_NON_AUTO_DISPOSABLE_WITH_TRACKING: u8 = 52;
 
 /// `_getVersion` 0xfffffe0009299478's answer.
@@ -102,6 +107,18 @@ const BAD_VERSION: i32 = -15;
 
 const SETS: usize = 0x100;
 const NON_AUTO_DISPOSABLE_SETS: usize = 0xc0;
+/// Read-only provider registered by InitCredentialEngine (26B123 +0x22c).
+const CONTEXT_POOL_INFO: u32 = 69;
+/// Age thresholds in CredSetPool_CollectStats, oldest bucket first.
+const CONTEXT_AGE_THRESHOLDS_MS: [u64; 7] = [
+    604_801_000,
+    86_401_000,
+    43_201_000,
+    3_601_000,
+    1_801_000,
+    601_000,
+    61_000,
+];
 const TRACKING_MODULUS: u32 = 99_901;
 const TRACKING_BASE: u32 = 100;
 /// Tries for a fresh random handle; a bound of the model, not of ACM.
@@ -182,9 +199,12 @@ struct Set {
     tracking: u32,
     non_auto_disposable: bool,
     externalized: bool,
+    /// System counter value when the context was created.
+    created_at: u64,
     /// Its place in the use order: larger is more recent.
     used: u64,
     credentials: Vec<Credential>,
+    data: context_data::Storage,
 }
 
 /// ACM's credential sets, as the SEP keeps them for this boot.
@@ -213,7 +233,7 @@ impl Default for Credentials {
 }
 
 impl Credentials {
-    /// Name what is not modeled, once per boot each; never a secret.
+    /// Record a diagnostic once per boot without credential data.
     fn report(&mut self, line: String) {
         if !self.reported.contains(&line) {
             self.diagnostics
@@ -244,6 +264,7 @@ impl Credentials {
         head: Head,
         input: &[u8],
         entropy: &mut dyn Entropy,
+        now: u64,
     ) -> core::result::Result<Vec<u8>, Failure> {
         match head.command {
             GET_SUPPORTED_VERSION => {
@@ -263,6 +284,7 @@ impl Credentials {
                 head.command == CONTEXT_CREATE_NON_AUTO_DISPOSABLE_WITH_TRACKING,
                 head.command != CONTEXT_CREATE,
                 entropy,
+                now,
             ),
             CONTEXT_DELETE => {
                 let handle = handle_input(input)?;
@@ -319,10 +341,16 @@ impl Credentials {
                 Ok(u32::from(found).to_le_bytes().to_vec())
             }
             VERIFY_POLICY => self.verify_policy(head.version, input),
-            GET_ENVIRONMENT_VARIABLE => self.environment_variable(input),
+            VERIFY_ACL_CONSTRAINT | VERIFY_ACL_CONSTRAINT_FOR_OPERATION => {
+                self.verify_acl(input, head.command == VERIFY_ACL_CONSTRAINT_FOR_OPERATION)
+            }
+            GET_ENVIRONMENT_VARIABLE => self.environment_variable(input, now),
             SET_ENVIRONMENT_VARIABLE | SET_ENVIRONMENT_VARIABLE_EXTENDED => self
                 .set_environment_variable(head.command == SET_ENVIRONMENT_VARIABLE_EXTENDED, input)
                 .map(|()| Vec::new()),
+            CONTEXT_SET_DATA | CONTEXT_GET_DATA => {
+                self.context_data(head.command == CONTEXT_SET_DATA, input, entropy)
+            }
             command => {
                 let leading = input.get(..4).map_or(0, |word| {
                     u32::from_le_bytes(word.try_into().expect("4 bytes"))
@@ -340,11 +368,129 @@ impl Credentials {
         }
     }
 
+    fn context_data(
+        &mut self,
+        set_data: bool,
+        input: &[u8],
+        entropy: &mut dyn Entropy,
+    ) -> Result<Vec<u8>, Failure> {
+        let request = context_data::Request::decode(set_data, input)?;
+        let handle = request.handle;
+        let kind = request.kind;
+        usable(&handle)?;
+        let at = self.touch(&handle)?;
+        let slot = context_data::slot(kind)?;
+        match if set_data { slot.write } else { slot.read } {
+            Access::Denied => return Err(context_data::DENIED.into()),
+            Access::Unmodeled => return Err(self.context_data_unmodeled(kind, "its access rules")),
+            Access::Allowed => {}
+        }
+        let encrypted = request.parameters == Parameters::Encrypted;
+        let clear_with_version_zero = request.parameters == Parameters::VersionZero
+            && kind == PASSPHRASE_SLOT
+            && matches!(&request.operation, Operation::Set(bytes) if bytes.is_empty());
+        let parameters_allowed = match request.parameters {
+            Parameters::Plain => true,
+            Parameters::VersionZero => clear_with_version_zero,
+            Parameters::Encrypted => kind == PASSPHRASE_SLOT,
+            Parameters::Unsupported => false,
+        };
+        if !parameters_allowed {
+            let command = if set_data {
+                CONTEXT_SET_DATA
+            } else {
+                CONTEXT_GET_DATA
+            };
+            self.report(format!(
+                "cmd {command} context data type {kind} has unsupported parameters"
+            ));
+            return Err(Failure::Unmodeled(refuse!(
+                "SEP context data access is not implemented",
+                command,
+                kind,
+                what = "its parameters"
+            )));
+        }
+        match request.operation {
+            Operation::Get {
+                property,
+                size_only,
+            } => {
+                if property > 4 {
+                    return Err(BAD_PARAMETER.into());
+                }
+                if property != 0 {
+                    return Err(self.context_data_unmodeled(kind, "a separate property"));
+                }
+                if slot.exclusive
+                    && self
+                        .sets
+                        .iter()
+                        .any(|set| set.handle != handle && !set.data.get(kind).is_empty())
+                {
+                    return Err(context_data::DENIED.into());
+                }
+                let data = &mut self.sets[at].data;
+                if kind == TRANSPORT_SEED {
+                    return data.seed(size_only, entropy);
+                }
+                if encrypted {
+                    return data.read_encrypted(&handle, size_only, entropy);
+                }
+                if kind == PASSPHRASE_SLOT && data.has_protected_data() {
+                    return Err(context_data::DENIED.into());
+                }
+                let bytes = data.get(kind);
+                if size_only {
+                    Ok((bytes.len() as u32).to_le_bytes().to_vec())
+                } else {
+                    Ok(bytes.to_vec())
+                }
+            }
+            Operation::Set(bytes) => {
+                if clear_with_version_zero {
+                    self.sets[at].data.clear_passphrase();
+                    return Ok(Vec::new());
+                }
+                if encrypted {
+                    self.sets[at]
+                        .data
+                        .write_encrypted(&handle, bytes, slot.maximum)?;
+                    return Ok(Vec::new());
+                }
+                if kind == PASSPHRASE_SLOT && self.sets[at].data.has_protected_data() {
+                    return Err(context_data::DENIED.into());
+                }
+                if bytes.len() > slot.maximum {
+                    return Err(BAD_PARAMETER.into());
+                }
+                if slot.exclusive {
+                    for set in &mut self.sets {
+                        set.data.set(kind, &[]);
+                    }
+                }
+                self.sets[at].data.set(kind, bytes);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn context_data_unmodeled(&mut self, kind: u32, what: &'static str) -> Failure {
+        self.unmodeled(
+            format!("context data type {kind} needs {what}, which is not modeled"),
+            refuse!("SEP context data access is not implemented", kind, what),
+        )
+    }
+
     /// GetEnvironmentVariable (`Exec_ACMGetEnvironmentVariable`
     /// 0xfffffe000928948c): no input is -3, less than the u32 variable is
     /// -5, and bytes after it are not read. The output is the variable's
     /// data ([`Variables::get`]).
-    fn environment_variable(&mut self, input: &[u8]) -> core::result::Result<Vec<u8>, Failure> {
+    fn environment_variable(
+        &mut self,
+        input: &[u8],
+        now: u64,
+    ) -> core::result::Result<Vec<u8>, Failure> {
         if input.is_empty() {
             return Err(BAD_PARAMETER.into());
         }
@@ -357,8 +503,40 @@ impl Credentials {
             // enabling it does not survive a reboot.
             return Ok(vec![LOCKDOWN_OFF]);
         }
+        if variable == CONTEXT_POOL_INFO {
+            return Ok(self.context_pool_info(now));
+        }
         let answer = self.variables.get(variable);
         answer.map_err(|refused| self.environment_refused(refused))
+    }
+
+    /// CredSetPool_ContextPoolInfoDataProvider (26B123 0xfffffe00092e3c6c):
+    /// two limits, three live counts and eight age counts, all little-endian u16.
+    fn context_pool_info(&self, now: u64) -> Vec<u8> {
+        let mut by_disposability = [0u16; 2];
+        let mut by_age = [0u16; CONTEXT_AGE_THRESHOLDS_MS.len() + 1];
+        for set in &self.sets {
+            by_disposability[usize::from(set.non_auto_disposable)] += 1;
+            let age_ms = now.saturating_sub(set.created_at) / (FREQUENCY_HZ / 1_000);
+            let bucket = CONTEXT_AGE_THRESHOLDS_MS
+                .iter()
+                .position(|&threshold| age_ms >= threshold)
+                .unwrap_or(CONTEXT_AGE_THRESHOLDS_MS.len());
+            by_age[bucket] += 1;
+        }
+        let allocated = self.sets.len() as u16;
+        let [auto_disposable, non_auto_disposable] = by_disposability;
+        [
+            SETS as u16,
+            NON_AUTO_DISPOSABLE_SETS as u16,
+            allocated,
+            auto_disposable,
+            non_auto_disposable,
+        ]
+        .into_iter()
+        .chain(by_age)
+        .flat_map(u16::to_le_bytes)
+        .collect()
     }
 
     /// SetEnvironmentVariable (`Exec_ACMSetEnvironmentVariable`
@@ -435,6 +613,7 @@ impl Credentials {
         non_auto_disposable: bool,
         tracked: bool,
         entropy: &mut dyn Entropy,
+        now: u64,
     ) -> core::result::Result<Vec<u8>, Failure> {
         // The session UID: CreateCredentialSet logs it and keeps it in the
         // set; nothing this model serves reads it.
@@ -488,8 +667,10 @@ impl Credentials {
             tracking,
             non_auto_disposable,
             externalized: false,
+            created_at: now,
             used: self.uses,
             credentials: Vec::new(),
+            data: context_data::Storage::default(),
         });
         let mut output = handle.to_vec();
         output.push(self.logging);
@@ -508,14 +689,18 @@ impl Credentials {
 
     /// The set of `handle`, now its most recent use.
     fn find(&mut self, handle: &Handle) -> core::result::Result<&mut Set, Failure> {
+        let at = self.touch(handle)?;
+        Ok(&mut self.sets[at])
+    }
+
+    fn touch(&mut self, handle: &Handle) -> core::result::Result<usize, Failure> {
         if *handle == NULL_HANDLE {
             return Err(BAD_PARAMETER.into());
         }
         let at = self.position(handle)?;
         self.uses += 1;
-        let set = &mut self.sets[at];
-        set.used = self.uses;
-        Ok(set)
+        self.sets[at].used = self.uses;
+        Ok(at)
     }
 
     fn add(&mut self, input: &[u8]) -> core::result::Result<Vec<u8>, Failure> {
@@ -595,10 +780,7 @@ impl Credentials {
             .credentials
             .iter()
             .any(|credential| credential.kind == PASSCODE_VALIDATED);
-        let (satisfied, requirement) = match policy {
-            policy::Policy::Biometrics => policy::biometrics(version),
-            _ => policy::device_owner(policy, version, passcode),
-        };
+        let (satisfied, requirement) = policy::requirements(policy, version, passcode);
         if satisfied && !request.preflight {
             self.report(String::from(
                 "credential usage counts are not kept: a PasscodeValidated credential lasts as long as its context",
@@ -607,6 +789,23 @@ impl Credentials {
         let mut output = u32::from(satisfied).to_le_bytes().to_vec();
         output.extend_from_slice(&requirement);
         Ok(output)
+    }
+
+    fn verify_acl(
+        &mut self,
+        input: &[u8],
+        for_operation: bool,
+    ) -> core::result::Result<Vec<u8>, Failure> {
+        let request = policy::AclRequest::parse(input, for_operation)?;
+        usable(&request.handle)?;
+        self.find(&request.handle)?;
+        let Some(satisfied) = request.boolean_constraint() else {
+            return Err(self.unmodeled(
+                String::from("only boolean ACL constraints without parameters are modeled"),
+                refuse!("SEP credential manager does not model this ACL constraint"),
+            ));
+        };
+        Ok(policy::acl_reply(satisfied))
     }
 }
 

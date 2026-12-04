@@ -10,7 +10,9 @@
 //! tile's threadgroup memory persists across the pass's tile dispatches in
 //! memory the pass allocates at its first dispatch that uses any, which
 //! the function copies in where it starts and out where it ends.
-use super::{BufferRef, CommandBuffer, ComputePipelineState, Resolver, Slot, render::render};
+use super::{
+    BufferRef, CommandBuffer, ComputePipelineState, Resolver, Slot, SurfaceWrite, render::render,
+};
 use crate::metal::{
     binding::{DispatchArguments, PushConstants, ResourceId},
     capabilities::{MAX_BUFFER_BINDINGS, Size},
@@ -33,6 +35,8 @@ pub(in crate::metal::command_buffer) struct TileState {
     /// `setThreadgroupMemoryLength:offset:atIndex:`, as (index, length,
     /// offset).
     threadgroups: Vec<(u32, u64, u64)>,
+    /// IOSurface texture bindings with a storage view.
+    surface_textures: Vec<(u32, SurfaceWrite)>,
     /// The address of the pass's persistent tile memory, once allocated.
     memory: Option<u64>,
 }
@@ -78,9 +82,19 @@ impl CommandBuffer {
         self.set_tile_buffer(Some(buffer), 0, index)
     }
 
-    pub fn set_tile_texture(&mut self, texture: ResourceId, index: u32) -> Result<()> {
-        render(&mut self.encoder)?;
-        self.bindings.set_texture(Slot::Tile, texture, index)
+    pub(crate) fn set_tile_texture(
+        &mut self,
+        texture: ResourceId,
+        index: u32,
+        surface: Option<SurfaceWrite>,
+    ) -> Result<()> {
+        let tile = &mut render(&mut self.encoder)?.tile;
+        self.bindings.set_texture(Slot::Tile, texture, index)?;
+        tile.surface_textures.retain(|&(slot, _)| slot != index);
+        if let Some(write) = surface {
+            tile.surface_textures.push((index, write));
+        }
+        Ok(())
     }
 
     pub fn set_tile_sampler(
@@ -204,6 +218,20 @@ impl CommandBuffer {
             None => 0,
         };
         let pipeline = resolver.compute_pipeline(&state, &specialization)?;
+        let mut writes = Vec::<SurfaceWrite>::new();
+        if !groups.contains(&0) {
+            for (index, write) in &render.tile.surface_textures {
+                if state
+                    .interface
+                    .textures
+                    .iter()
+                    .any(|usage| usage.index == *index && usage.access.writes())
+                    && !writes.iter().any(|pending| pending.root == write.root)
+                {
+                    writes.push(write.clone());
+                }
+            }
+        }
         // The tile function accesses its attachments as storage.
         let accessed = (0..target.attachments.len())
             .filter(|&index| target.attachments[index].is_some())
@@ -238,21 +266,28 @@ impl CommandBuffer {
             grid: [0; 3],
             ..self.bindings.constants
         };
-        self.outside_pass(resolver, |recorder| {
-            recorder.access(Use::new(
-                PipelineStages::COMPUTE_SHADER,
-                Access::SHADER_READ | Access::SHADER_WRITE,
-            ));
-            recorder.push(Command::BindPipeline {
-                bind_point: PipelineBindPoint::Compute,
-                pipeline,
-            });
-            recorder.push(Command::PushConstants(constants));
-            if !groups.contains(&0) {
-                recorder.push(Command::Dispatch([groups[0], groups[1], 1]));
-            }
-            recorder.access(RENDER_PASS);
-        })?;
+        self.suspend_rendering()?;
+        self.flush_render_surface_writes();
+        self.recorder.access(Use::new(
+            PipelineStages::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE,
+        ));
+        self.recorder.push(Command::BindPipeline {
+            bind_point: PipelineBindPoint::Compute,
+            pipeline,
+        });
+        self.recorder.push(Command::PushConstants(constants));
+        if !groups.contains(&0) {
+            self.recorder
+                .push(Command::Dispatch([groups[0], groups[1], 1]));
+        }
+        // Draws in this same Metal pass may sample another view of rows
+        // the tile function just cleared or filtered.
+        for write in &writes {
+            self.store_surface_rows(write);
+        }
+        self.recorder.access(RENDER_PASS);
+        self.resume_rendering(resolver)?;
         // The draws after it push their own constants again.
         self.bindings.pushed = None;
         Ok(())

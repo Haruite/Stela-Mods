@@ -52,11 +52,13 @@
 //!   (0x10000b520..0x10000b628) calls a failed call, or a state provisioned
 //!   but not initialized, a bad security state and offers only "Erase and
 //!   Recover" ("Manually Reformatted Disk Detected").
-//! - GET_BLOB_STATE 0x48 (0x2d471f0): handle, parameters, wrapped VEK -> a
+//! - GET_BLOB_STATE 0x48 (0x2d471f0): handle, parameters, wrapped blob -> a
 //!   DER dictionary `_decode_fv_blob_state` (0x2d5f8ec) reads: `kt` type,
 //!   `kid` and `id` (16-byte octet strings), `f` flags, `kv` version, `sr`
-//!   (up to eight reserved octets) and optional counters. Flags bit 2 means
-//!   the VEK is user-protected and bit 3 system-protected
+//!   (up to eight reserved octets) and optional counters. MobileKeyBag's
+//!   `fv_get_policy_status` (26B123, arm64e +0xf880) uses this command
+//!   on the user's wrapped KEK before password verification. For VEKs,
+//!   flags bit 2 means user-protected and bit 3 system-protected
 //!   (`_apfs_vek_get_aks_state` 0x482e554, whose results
 //!   `setDictionaryForVolume` publishes as `VEKUserProtected` and
 //!   `VEKSystemProtected`). `handle_is_vol_locked` reads the second as a
@@ -364,10 +366,17 @@ impl VolumeKeys {
                 reply.blob(&output);
             }
             GET_BLOB_STATE => {
-                let wrapped_vek = fields.blob()?;
+                let wrapped = fields.blob()?;
                 fields.end()?;
-                let vek = Vek::parse(wrapped_vek)?;
-                reply.blob(&vek.state());
+                let state = if wrapped.starts_with(&KEK_MAGIC) {
+                    // Stela stores password verifiers in the same format
+                    // as KEKs. A metadata query never opens the user's seal.
+                    let uuid = kek_uuid(wrapped)?;
+                    blob_state(WRAPPED_KEK, &uuid, &[0; UUID_BYTES], 0)
+                } else {
+                    Vek::parse(wrapped)?.state()
+                };
+                reply.blob(&state);
             }
             _ => return Err(refuse!("SEP volume-key command is not implemented")),
         }
@@ -546,15 +555,19 @@ impl<'a> Vek<'a> {
             .into_iter()
             .filter(|(seal, _)| self.flags & seal != 0)
             .fold(0, |flags, (_, protected)| flags | protected);
-        dictionary(&[
-            (b"f", number(protection as u8)),
-            (b"id", tagged(4, &self.kek)),
-            (b"kid", tagged(4, self.uuid)),
-            (b"kt", number(WRAPPED_VEK as u8)),
-            (b"kv", number(1)),
-            (b"sr", tagged(4, &[0; 8])),
-        ])
+        blob_state(WRAPPED_VEK, self.uuid, &self.kek, protection)
     }
+}
+
+fn blob_state(kind: u32, uuid: &[u8], wrapping_uuid: &[u8], protection: u32) -> Vec<u8> {
+    dictionary(&[
+        (b"f", number(protection as u8)),
+        (b"id", tagged(4, wrapping_uuid)),
+        (b"kid", tagged(4, uuid)),
+        (b"kt", number(kind as u8)),
+        (b"kv", number(1)),
+        (b"sr", tagged(4, &[0; 8])),
+    ])
 }
 
 /// The SIDP status of a SEP that provisioned none: a DER SEQUENCE holding

@@ -26,9 +26,11 @@
 //! live copied texture, and one that wrote the surface through another
 //! texture or a buffer refreshes it at its end; a pass after another
 //! texture over the same surface stored it in the same command buffer
-//! refreshes it before; and an encode writes each texel whose codes or
-//! alpha changed into the planes and the copy both, comparing with the
-//! copy, which replaces the working image's mirror. Decodes read the copy.
+//! refreshes it before. After an encode, other textures' aligned copies
+//! must see the new planes before later encoders sample them. The encode
+//! writes each texel whose codes or alpha changed into the planes and its
+//! own copy, which it compares with in place of the working image's
+//! mirror. Decodes read the copy.
 //! The planes stay what the display, the CPU and other processes' textures
 //! read. A texture only sampled, as another process's over a surface it
 //! does not render, keeps no copy and samples the planes in guest RAM:
@@ -110,10 +112,9 @@ pub struct PlaneChanges {
     surfaces: Vec<(u32, u64, u64)>,
     /// Stores of unreported surfaces, which advance every generation.
     unreported: u64,
-    /// Each surface the passes stored and the texture they stored through,
-    /// whose device copies of the surface's planes the store leaves current
-    /// ([`PlaneCopy`]); another texture's are refreshed before its next pass.
-    writers: Vec<(u32, u32)>,
+    /// The last writer of a surface's rows. A buffer write leaves every
+    /// device copy stale. A texture write leaves its own copy current.
+    writers: Vec<(u32, Option<TextureId>)>,
     /// What its passes convert, which the commit adds to the profile's
     /// report.
     pub(crate) counts: crate::metal::device::pass_times::PlaneCounts,
@@ -161,6 +162,17 @@ impl PlaneChanges {
             .expect("the surface was just read");
         slot.2 += 1;
         slot.1 + slot.2 + self.unreported
+    }
+
+    /// Notes the latest writer of the rows shared by the surface's textures.
+    pub(crate) fn store_via(&mut self, surface: u32, device: u64, writer: Option<TextureId>) -> u64 {
+        let generation = self.store(surface, device);
+        if let Some((_, previous)) = self.writers.iter_mut().find(|(known, _)| *known == surface) {
+            *previous = writer;
+        } else {
+            self.writers.push((surface, writer));
+        }
+        generation
     }
 }
 
@@ -683,6 +695,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         Ok(created)
     }
 
+    pub(crate) fn surface_generation(&self, surface: u32) -> u64 {
+        self.resources
+            .extended_generations
+            .get(&surface)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Applies a committed command buffer's [`PlaneChanges`]: its stores
     /// advance the surfaces' generations and its passes leave the textures'
     /// states. A texture destroyed since keeps none. Were a generation the
@@ -794,12 +814,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // The state as this command buffer's earlier passes leave it; its
         // commit applies what this pass changes ([`PlaneChanges`]).
         let state = changes.state(id.0).unwrap_or(kept);
-        let generations = &self.resources.extended_generations;
-        let device = |surface: u32| generations.get(&surface).copied().unwrap_or_default();
         // The working image holds the planes when nothing wrote them since
         // this texture's last stored pass: neither the CPU (the seed is the
         // same) nor another texture (the generation is).
-        let generation = surface.map(|(surface, _)| changes.generation(surface, device(surface)));
+        let generation = surface
+            .map(|(surface, _)| changes.generation(surface, self.surface_generation(surface)));
         let current = surface.is_some()
             && state.surface == surface
             && state.synced.is_some()
@@ -814,7 +833,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 changes
                     .writers
                     .iter()
-                    .any(|&(written, writer)| written == surface && writer != id.0)
+                    .any(|&(written, writer)| written == surface && writer != Some(id))
             });
         // A pass that stores writes the planes under every other texture's
         // image: of its surface, or of any surface when the guest did not
@@ -822,16 +841,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // planes where it held them before, or decodes or clears them all.
         let synced = match surface {
             Some((surface, _)) if stores => {
-                let generation = changes.store(surface, device(surface));
-                if let Some(writer) = changes
-                    .writers
-                    .iter_mut()
-                    .find(|(written, _)| *written == surface)
-                {
-                    writer.1 = id.0;
-                } else {
-                    changes.writers.push((surface, id.0));
-                }
+                let generation =
+                    changes.store_via(surface, self.surface_generation(surface), Some(id));
                 (settled && (current || extent == size)).then_some(generation)
             }
             None if stores => {
@@ -849,6 +860,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             },
         );
         Ok(Some(ExtendedPlanes {
+            surface: surface.map(|(surface, _)| (surface, id)),
             storage: working.id,
             encoding,
             extent,
@@ -1156,6 +1168,86 @@ mod tests {
         device.destroy_texture(second).unwrap();
         device.destroy_texture(first).unwrap();
         assert!(device.resources.extended_generations.is_empty());
+    }
+
+    #[test]
+    fn a_store_through_the_alpha_plane_invalidates_the_working_image() {
+        let mut device = device();
+        let buffer = device
+            .new_buffer(5_251_264, options(StorageMode::Shared))
+            .unwrap();
+        let mut planes = PLANES;
+        planes[1].bytes_per_row += 16;
+        let full = device
+            .new_extended_plane_texture(
+                buffer,
+                &surface_texture(PixelFormat::Rgb10A8_2pXr10),
+                planes,
+            )
+            .unwrap();
+        let alpha = device
+            .new_texture_from_buffer(
+                buffer,
+                &surface_texture(PixelFormat::R8Unorm),
+                planes[1].offset,
+                planes[1].bytes_per_row,
+            )
+            .unwrap();
+        assert!(device.has_aligned_copy(alpha));
+        let alpha_image = device.texture_image(alpha).unwrap();
+        let surface = Some((7, 1));
+        let load = reported(full, LoadAction::Load, surface);
+        let mut write = reported(alpha, LoadAction::Clear, surface);
+        assert_eq!(conversions(&mut device, &load), ["decode"]);
+        assert!(conversions(&mut device, &load).is_empty());
+
+        // An ordinary pass can write the alpha plane without changing the
+        // CPU seed. An extended-range pass in a later buffer must reload it.
+        assert!(conversions(&mut device, &write).is_empty());
+        assert_eq!(conversions(&mut device, &load), ["decode"]);
+        assert!(conversions(&mut device, &load).is_empty());
+
+        // The same dependency within one command buffer needs the actual
+        // copy-back before the decode, including deferred store actions.
+        write.color_attachments[0].as_mut().unwrap().store_action = StoreAction::Unknown;
+        let mut commands = device.new_command_buffer();
+        device.begin_render(&mut commands, &write).unwrap();
+        commands
+            .set_store_action(crate::metal::pass::AttachmentSlot::Color(0), StoreAction::Store)
+            .unwrap();
+        commands.end_encoding(&mut device.resolver()).unwrap();
+        device.begin_render(&mut commands, &load).unwrap();
+        commands.end_encoding(&mut device.resolver()).unwrap();
+        device.commit(commands).unwrap();
+        let recorded = &device.backend().submissions.last().unwrap()[0].commands;
+        let copy_back = recorded
+            .iter()
+            .position(|command| matches!(command, Command::CopyImageToBuffer { src, .. } if *src == alpha_image))
+            .unwrap();
+        let decode = recorded
+            .iter()
+            .position(|command| matches!(command, Command::StoreTexels { count, .. } if *count == 1280 * 800))
+            .unwrap();
+        assert!(copy_back < decode);
+        assert!(conversions(&mut device, &load).is_empty());
+
+        write.color_attachments[0].as_mut().unwrap().store_action = StoreAction::DontCare;
+        assert!(conversions(&mut device, &write).is_empty());
+        assert!(conversions(&mut device, &load).is_empty());
+
+        // A blit goes through the same plane without an attachment or a CPU
+        // seed change. Its store must invalidate the working image too.
+        let mut commands = device.new_command_buffer();
+        commands.surfaces.push(crate::metal::device::SurfaceNote {
+            texture: Some(alpha),
+            surface: 7,
+            seed: 1,
+        });
+        commands.begin_blit().unwrap();
+        device.note_texture_write(&mut commands, alpha);
+        commands.end_encoding(&mut device.resolver()).unwrap();
+        device.commit(commands).unwrap();
+        assert_eq!(conversions(&mut device, &load), ["decode"]);
     }
 
     /// A command buffer dropped after planning a pass (its replay answered

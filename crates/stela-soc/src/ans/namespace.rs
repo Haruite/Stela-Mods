@@ -27,6 +27,9 @@ use stela_drivers::block::BlockError;
 
 use stela_soc_data::ans::{BLOCK_BYTES, Description};
 
+/// The Apple namespace exposed as EmbeddedDeviceTypePanicLog.
+const PANIC_LOG_KIND: u32 = 8;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Namespace {
     pub description: Description,
@@ -178,6 +181,28 @@ impl Medium {
             host_blocks_per_lba: ratio,
             erased: Erased::default(),
         })
+    }
+
+    /// An all-zero first block cannot hold a panic log header. Old bytes can
+    /// remain in the other blocks of a reused host partition. Hide them
+    /// using the same read mask as namespace erasure; successful writes
+    /// make their blocks visible again. Keep any nonempty header available
+    /// to the guest, including report formats we do not recognise.
+    pub(super) fn mask_empty_panic_logs(&mut self) {
+        let mut header = [0; BLOCK_BYTES as usize];
+        for namespace in self
+            .namespaces
+            .iter()
+            .filter(|namespace| namespace.description.kind == PANIC_LOG_KIND)
+        {
+            let address = namespace.first * self.host_blocks_per_lba;
+            if self.device.read(address, &mut header).is_ok()
+                && header.iter().all(|&byte| byte == 0)
+            {
+                self.erased
+                    .insert(namespace.first, namespace.first + namespace.blocks);
+            }
+        }
     }
 
     pub fn namespace(&self, id: u32) -> Option<Namespace> {
@@ -464,6 +489,46 @@ mod tests {
             host.read((first + 7) * ratio, &mut stale).unwrap();
             assert_eq!(stale, [0x5a; 4096]);
         }
+    }
+
+    #[test]
+    fn empty_panic_header_masks_only_the_stale_panic_blocks() {
+        for block_size in [512, 4096] {
+            let (mut medium, mut host) = erasable(block_size);
+            let address = medium.address(2, 1, 1).unwrap();
+            let old = [0x5a; 4096];
+            medium.write(1, 1, &old).unwrap();
+            host.write(address, &old).unwrap();
+
+            medium.mask_empty_panic_logs();
+            assert!(medium.plan_read(address, 1).address.is_none());
+            let mut data = [0; 4096];
+            medium.read(2, 1, &mut data).unwrap();
+            assert_eq!(data, [0; 4096]);
+            medium.read(1, 1, &mut data).unwrap();
+            assert_eq!(data, old);
+            host.read(address, &mut data).unwrap();
+            assert_eq!(data, old);
+
+            let new = [0xc7; 4096];
+            medium.write(2, 1, &new).unwrap();
+            medium.read(2, 1, &mut data).unwrap();
+            assert_eq!(data, new);
+        }
+    }
+
+    #[test]
+    fn nonempty_panic_header_preserves_the_payload() {
+        let (mut medium, _) = erasable(4096);
+        let mut header = [0; 4096];
+        header[..4].copy_from_slice(b"PEEP");
+        medium.write(2, 0, &header).unwrap();
+        let payload = [0x5a; 4096];
+        medium.write(2, 1, &payload).unwrap();
+        medium.mask_empty_panic_logs();
+        let mut data = [0; 4096];
+        medium.read(2, 1, &mut data).unwrap();
+        assert_eq!(data, payload);
     }
 
     #[test]

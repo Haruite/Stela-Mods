@@ -64,7 +64,9 @@
 //! itself: in the runs measured, WindowServer kept at most two of its own
 //! swaps open, while its cursor client (layer 1 only, one surface moved)
 //! kept submitting behind a fenced frame, 19 deep at most, until it
-//! cleared. The vsync callback
+//! cleared. A ready position-only cursor update can be previewed over the
+//! pixels already displayed without completing or drawing the blocked
+//! swaps. The vsync callback
 //! `D588` carries the vblank's own counter value, not the time the model
 //! looked, as its first value and as its timestamp, the second. The AP's
 //! library turns that timestamp from the coprocessor's clock, continuous
@@ -148,6 +150,9 @@ const UNMODELED_REPORTS: usize = 256;
 const QUEUED_SWAPS: usize = 256;
 /// Report progress once this many swaps have reached the scanout.
 const PRESENT_SUMMARY_INTERVAL: u64 = 256;
+/// The cursor client updates only this layer.
+const CURSOR_LAYER: usize = 1;
+const CURSOR_LAYERS: u32 = 1 << CURSOR_LAYER;
 /// The started swaps kept for submission. A client that dies between
 /// `swap_start_dcp` and its submit leaves its swap started for good, so the
 /// oldest is forgotten past this many (inferred: no swap ID ever revives).
@@ -769,13 +774,20 @@ struct Outgoing {
 /// (milliseconds), short enough that the devices' lock is not held for good.
 const SETTLE_SPINS: u64 = 1 << 26;
 
-/// What a vblank latched ([`Methods::batch`]): its counter and the count
-/// at the look that took it, the swaps it shows (the oldest `count`), the
-/// newest one's layer slots and layers, and the rows that may change.
+/// A regular batch completes the oldest swaps in order. A preview changes
+/// the already displayed cursor's position while those swaps stay queued.
+#[derive(Clone, Copy)]
+enum BatchKind {
+    Swaps(usize),
+    Repaint,
+    Cursor(u32),
+}
+
+/// The layers and damage latched for a vblank ([`Methods::batch`]).
 struct Batch {
     now: u64,
     due: u64,
-    count: usize,
+    kind: BatchKind,
     planes: [Option<scanout::Layer>; swap::LAYERS],
     layers: Vec<scanout::Layer>,
     damage: Option<core::ops::Range<usize>>,
@@ -804,6 +816,10 @@ pub struct Methods {
     compose_stall_reported: bool,
     /// The layer slots on screen since the last present, `None` before it.
     shown: Option<[Option<scanout::Layer>; swap::LAYERS]>,
+    /// The cursor swap previewed on screen while awaiting its normal latch.
+    cursor_previewed: Option<u32>,
+    /// A cursor preview failed. A desktop frame reopens this path.
+    cursor_preview_refused: bool,
     /// Slots that swaps dropped without a present (an abort or a shutdown)
     /// had set: their surfaces may differ from what is on screen.
     unshown: u32,
@@ -1009,6 +1025,8 @@ impl Methods {
             in_place: false,
             compose_stall_reported: false,
             shown: None,
+            cursor_previewed: None,
+            cursor_preview_refused: false,
             unshown: 0,
             repaint_refused: false,
             advertised,
@@ -1170,7 +1188,7 @@ impl Methods {
     /// a display it took after that frame was presented: the frame is then
     /// presented again, whole ([`Self::repaint_wanted`]).
     pub fn frame_ready(&mut self, now: u64) -> bool {
-        self.swap_ready(now) || self.repaint_wanted()
+        self.latch_ready(now) || self.repaint_wanted()
     }
 
     /// Whether the scanout wants the frame on screen presented again, whole,
@@ -1190,17 +1208,77 @@ impl Methods {
                 .is_some_and(|scanout| scanout.wants_frame())
     }
 
-    /// Whether the last vblank latches a swap at counter `now`
-    /// ([`Self::frame_ready`]).
-    fn swap_ready(&mut self, now: u64) -> bool {
+    /// Whether the last vblank can show a swap or a cursor position.
+    fn latch_ready(&mut self, now: u64) -> bool {
         if self.latched.is_none() {
             return false;
         }
-        if self.ready_swaps(now) != 0 {
+        if self.ready_swaps(now) != 0 || self.cursor_preview().is_some() {
             return true;
         }
         self.latched = None;
         false
+    }
+
+    /// The newest pure movement of the already displayed cursor. Keep all
+    /// desktop and cursor buffers owned by their original swaps. If any
+    /// pending swap updates pixels we would read, leave it to the fences.
+    fn cursor_preview(&self) -> Option<(u32, scanout::Layer)> {
+        if self.unshown != 0 || self.cursor_preview_refused {
+            return None;
+        }
+        let scanout = self.scanout.as_ref()?;
+        if scanout.queued() || scanout.wants_frame() {
+            return None;
+        }
+        let shown = self.shown.as_ref()?;
+        let original = shown[CURSOR_LAYER]?;
+        let mut preview = None;
+        for frame in &self.frames {
+            if frame.updated & CURSOR_LAYERS == 0 {
+                continue;
+            }
+            let cursor = frame.planes[CURSOR_LAYER]?;
+            if frame.fenced & CURSOR_LAYERS != 0 || !same_cursor(original, cursor) {
+                return None;
+            }
+            if frame.updated == CURSOR_LAYERS && frame.fenced == 0 {
+                preview = Some((frame.swap_id, cursor));
+            }
+        }
+        let (swap, cursor) = preview?;
+        let difference = original.destination.y.abs_diff(cursor.destination.y);
+        if original.destination == cursor.destination || difference > cursor.destination.height {
+            return None;
+        }
+        // The displayed surfaces must still hold their old pixels. Check
+        // IDs and I/O ranges, including the second plane of XR surfaces.
+        let visible: Vec<_> = shown
+            .iter()
+            .flatten()
+            .map(|layer| Some((layer.id, super::compose::layer_spans(layer)?)))
+            .collect::<Option<_>>()?;
+        for frame in &self.frames {
+            let updated = (frame.updated & !CURSOR_LAYERS) | frame.fenced;
+            for (slot, layer) in frame.planes.iter().enumerate() {
+                if updated & (1 << slot) == 0 {
+                    continue;
+                }
+                let Some(layer) = layer else { continue };
+                let spans = super::compose::layer_spans(layer)?;
+                if visible.iter().any(|(id, visible)| {
+                    (*id != 0 && *id == layer.id)
+                        || spans.iter().any(|span| {
+                            visible
+                                .iter()
+                                .any(|rows| span.start < rows.end && rows.start < span.end)
+                        })
+                }) {
+                    return None;
+                }
+            }
+        }
+        Some((swap, cursor))
     }
 
     /// `io_fence_notify`: the GPU finished `surface` for `swap_id`. A queued
@@ -1287,7 +1365,7 @@ impl Methods {
         self.last_vblank = Some(due);
         // The latch takes only what is ready at its vblank.
         self.latched = Some(due);
-        self.swap_ready(now);
+        self.latch_ready(now);
         if self.vsyncs() {
             self.refresh = Some(due);
         }
@@ -1398,15 +1476,7 @@ impl Methods {
             read,
             &mut self.frame,
         );
-        if batch.count == 0 {
-            return self.repainted(presented);
-        }
-        presented?;
-        // Both the surface DMA and host sink can refuse. The submitted swaps
-        // own their surfaces until presentation succeeds, or the AP explicitly
-        // aborts/shuts down; neither failure consumes them or queues D594.
-        self.presented(batch);
-        Ok(())
+        self.finish_present(batch, presented, None).map(|_| ())
     }
 
     /// What the vblank the display last passed latches at counter `now`,
@@ -1417,13 +1487,13 @@ impl Methods {
             return None;
         }
         self.refresh(now);
-        if !self.swap_ready(now) {
+        if !self.latch_ready(now) {
             // The frame on screen again, whole, completing no swap.
             let planes = self.shown.filter(|_| self.repaint_wanted())?;
             return Some(Batch {
                 now,
                 due: now,
-                count: 0,
+                kind: BatchKind::Repaint,
                 planes,
                 layers: planes.iter().flatten().copied().collect(),
                 damage: None,
@@ -1431,9 +1501,36 @@ impl Methods {
         }
         let due = self.latched.expect("a ready frame has an open latch");
         let count = self.ready_swaps(now);
-        let newest = &self.frames[count - 1];
-        let planes = newest.planes;
-        let layers = newest.layers();
+        if count == 0 {
+            let (swap, cursor) = self.cursor_preview()?;
+            let shown = self.shown?;
+            let mut planes = shown;
+            planes[CURSOR_LAYER] = Some(cursor);
+            return Some(Batch {
+                now,
+                due,
+                kind: BatchKind::Cursor(swap),
+                planes,
+                layers: planes.iter().flatten().copied().collect(),
+                damage: Some(damage(&shown, &planes, CURSOR_LAYERS, self.mode().height)),
+            });
+        }
+        let mut planes = self.frames[count - 1].planes;
+        // An older desktop frame can finish while the movement we showed
+        // still queues behind another fence. Keep its position if it is
+        // still the same cursor image.
+        if let Some(preview) = self.cursor_previewed
+            && self
+                .frames
+                .iter()
+                .skip(count)
+                .any(|frame| frame.swap_id == preview)
+            && let Some(cursor) = self.shown.and_then(|shown| shown[CURSOR_LAYER])
+            && planes[CURSOR_LAYER].is_some_and(|older| same_cursor(older, cursor))
+        {
+            planes[CURSOR_LAYER] = Some(cursor);
+        }
+        let layers = planes.iter().flatten().copied().collect();
         let updated = self
             .frames
             .iter()
@@ -1445,7 +1542,7 @@ impl Methods {
         Some(Batch {
             now,
             due,
-            count,
+            kind: BatchKind::Swaps(count),
             planes,
             layers,
             damage,
@@ -1479,6 +1576,7 @@ impl Methods {
             probe.layers.clone(),
             probe.damage.clone(),
             pages,
+            matches!(probe.kind, BatchKind::Cursor(_)),
         );
         self.composing = Some((probe, done));
         Some(compose)
@@ -1549,14 +1647,43 @@ impl Methods {
             self.in_place = true;
             return Ok(false);
         }
-        if batch.count == 0 {
-            return self.repainted(result).map(|()| false);
+        self.finish_present(batch, result, Some(on_gpu))
+    }
+
+    fn finish_present(
+        &mut self,
+        batch: Batch,
+        result: Result<()>,
+        on_gpu: Option<bool>,
+    ) -> Result<bool> {
+        match batch.kind {
+            BatchKind::Repaint => self.repainted(result).map(|()| false),
+            BatchKind::Cursor(id) => {
+                if self.latched == Some(batch.due) {
+                    self.latched = None;
+                }
+                if let Err(reason) = result {
+                    self.cursor_preview_refused = true;
+                    self.refusal(format!("DCP cursor preview refused: {reason}"));
+                    return Ok(false);
+                }
+                self.shown = Some(batch.planes);
+                self.cursor_previewed = Some(id);
+                self.pacing.moved += 1;
+                MOVED.fetch_add(1, core::sync::atomic::Ordering::Release);
+                Ok(false)
+            }
+            BatchKind::Swaps(count) => {
+                // A failed present leaves the swaps and their surfaces owned.
+                result?;
+                if let Some(on_gpu) = on_gpu {
+                    self.pacing.gpu_composed += u32::from(on_gpu);
+                    self.pacing.cpu_composed += u32::from(!on_gpu);
+                }
+                self.presented(batch, count);
+                Ok(true)
+            }
         }
-        result?;
-        self.pacing.gpu_composed += u32::from(on_gpu);
-        self.pacing.cpu_composed += u32::from(!on_gpu);
-        self.presented(batch);
-        Ok(true)
     }
 
     /// Finish a present of the frame on screen again: it completes no swap.
@@ -1579,14 +1706,13 @@ impl Methods {
 
     /// Finish the present of `batch`, whose rows the scanout now holds:
     /// complete its swaps, oldest first, and pace by it.
-    fn presented(&mut self, batch: Batch) {
+    fn presented(&mut self, batch: Batch, count: usize) {
         let Batch {
             now,
             due,
-            count,
             planes,
             layers,
-            damage: _,
+            ..
         } = batch;
         // A vblank passed during a compose opened a new latch: it stays.
         if self.latched == Some(due) {
@@ -1603,8 +1729,12 @@ impl Methods {
         self.shown = Some(planes);
         self.unshown = 0;
         self.repaint_refused = false;
+        self.cursor_preview_refused = false;
         let waiting = self.frames.len();
         let batch: Vec<Frame> = self.frames.drain(..count).collect();
+        self.cursor_previewed = self
+            .cursor_previewed
+            .filter(|id| self.frames.iter().any(|frame| frame.swap_id == *id));
         let (shown, merged) = batch.split_last().expect("a latched batch is not empty");
         for frame in &batch {
             let ready = frame.ready_at.unwrap_or(now);
@@ -2788,6 +2918,12 @@ fn visible(
         }
     }
     Ok(shown)
+}
+
+fn same_cursor(mut original: scanout::Layer, cursor: scanout::Layer) -> bool {
+    original.destination.x = cursor.destination.x;
+    original.destination.y = cursor.destination.y;
+    original == cursor
 }
 
 /// The rows of a `height`-row screen that differ between slots `before` and

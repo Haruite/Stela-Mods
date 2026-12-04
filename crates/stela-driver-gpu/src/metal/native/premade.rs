@@ -65,6 +65,8 @@ pub(super) struct Image {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
     pub memory_type: u32,
+    /// Whether Vulkan restricts bindings to this image.
+    pub dedicated: bool,
     /// The image's `VkMemoryRequirements` size, which its memory spans.
     pub size: u64,
     /// The address of the memory mapped whole.
@@ -186,11 +188,12 @@ pub(super) fn image_job(
     info: ImageInfo,
     memory_types: Vec<u32>,
     mapped: bool,
+    dedicated: bool,
 ) -> Job {
     let device = device.clone();
     Job::new(key, Owner::Backend, move || {
         let made = (!gone.load(Ordering::Acquire))
-            .then(|| make_image(&device, &info, &memory_types, mapped))
+            .then(|| make_image(&device, &info, &memory_types, mapped, dedicated))
             .flatten()
             .map(Kind::Image);
         Box::new(Making { made, gone, device }) as Made
@@ -226,30 +229,31 @@ pub(super) fn block_job(
     })
 }
 
-/// Creates an image of `info` bound to memory dedicated to it, as the turn
-/// allocates an image's memory of its own
-/// ([`super::NativeBackend::create_image`]): such memory has no fill
-/// buffers, as images are cleared.
+/// Creates an image of `info` in its own allocation. The caller chooses
+/// whether to dedicate the allocation to the image. It is zeroed by
+/// clearing the image, so it takes no fill buffers.
 fn make_image(
     device: &ash::Device,
     info: &ImageInfo,
     memory_types: &[u32],
     mapped: bool,
+    dedicated: bool,
 ) -> Option<Image> {
     let image = objects::image(info, |create| {
         // SAFETY: the create info and its chain outlive the call.
         unsafe { device.create_image(create, None) }.map_err(super::failure)
     })
     .ok()?;
-    let (needs, _) = super::image_requirements(device, image);
-    let dedicated = Some(vk::MemoryDedicatedAllocateInfo::default().image(image));
+    let (needs, hints) = super::image_requirements(device, image);
+    let dedicated = dedicated || hints.requires_dedicated_allocation == vk::TRUE;
+    let allocation = dedicated.then(|| vk::MemoryDedicatedAllocateInfo::default().image(image));
     let allowed = memory_types
         .iter()
         .copied()
         .filter(|&memory_type| needs.memory_type_bits & (1 << memory_type) != 0);
     for memory_type in allowed {
         let Ok((memory, pointer)) =
-            memory::allocate_raw(device, memory_type, needs.size, dedicated, mapped)
+            memory::allocate_raw(device, memory_type, needs.size, allocation, mapped)
         else {
             continue;
         };
@@ -263,6 +267,7 @@ fn make_image(
             image,
             memory,
             memory_type,
+            dedicated,
             size: needs.size,
             pointer,
         });

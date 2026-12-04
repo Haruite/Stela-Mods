@@ -391,7 +391,15 @@ unsafe fn with_interrupts<R>(body: impl FnOnce() -> R) -> R {
 /// Logs why the service refused a guest's call, once for each reason.
 fn report(reason: &str) {
     static SEEN: Seen<512> = Seen::new();
-    if let Some(unheld) = SEEN.first_time(reason) {
+    // Routine refusals can fill their table before the first device loss.
+    // Keep a bounded table for the memory ranges reported on a loss.
+    static LOST_MEMORY: Seen<128> = Seen::new();
+    let first = if reason.starts_with("lost device memory:") {
+        LOST_MEMORY.first_time(reason)
+    } else {
+        SEEN.first_time(reason)
+    };
+    if let Some(unheld) = first {
         output::arguments(format_args!("GPU REFUSED {reason}{unheld}\n"));
     }
     // A reopen that failed may leave macOS no GPU: the next pump decides,
@@ -1671,9 +1679,20 @@ pub(in crate::engine) fn place(
     tree: &mut DeviceTree,
 ) -> Vec<(stela_gpu::Placement, Arc<dyn GateService>)> {
     let mut gates = Vec::new();
+    let gpus = installed()
+        .map(|gpu| gpu.start.bound.as_slice())
+        .unwrap_or(&[]);
     for (index, service) in shared().iter().enumerate() {
         match stela_gpu::place_gpu_gate(tree, index, window::BYTES) {
-            Ok(placement) => gates.push((placement, service.clone() as Arc<dyn GateService>)),
+            Ok(placement) => {
+                if let Some(gpu) = served_gpu(index).and_then(|bound| gpus.get(bound))
+                    && let Err(error) =
+                        stela_gpu::set_pci_ids(tree, index, gpu.drm.vendor, gpu.drm.device)
+                {
+                    crate::status::warn(&format!("GPU {index}'s PCI IDs have no place: {error}"));
+                }
+                gates.push((placement, service.clone() as Arc<dyn GateService>));
+            }
             Err(error) => {
                 crate::status::warn(&format!("GPU {index}'s gate has no place: {error}"));
             }

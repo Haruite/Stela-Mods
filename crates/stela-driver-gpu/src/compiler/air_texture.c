@@ -103,6 +103,8 @@ struct call {
    nir_def *never;
    /* The call's sampler's stela_air_sampler_filter bits, or NULL. */
    nir_def *filter;
+   const struct stela_air_sampler *sampler;
+   nir_def *sampler_id;
 };
 
 static bool
@@ -431,6 +433,8 @@ sampler_deref(struct call *call)
       fail(call, "a sampler is unbound");
       return NULL;
    }
+   call->sampler = id ? NULL : sampler;
+   call->sampler_id = id;
    if (options->sampler_never)
       call->never = options->sampler_never(call->b, id ? NULL : sampler, id, options->binding_data);
    /* A constexpr sampler's bits fold to a constant, which decides whether
@@ -888,6 +892,22 @@ xr_planes_color(nir_builder *b, nir_def *first, nir_def *second, const struct pl
                    nir_channel(b, second, 0));
 }
 
+/* The XR planes of an IOSurface have one level. A raw fetch outside
+ * them produces code zero, which decodes to negative RGB. A Metal read
+ * outside the texture returns transparent black in the decoded space. */
+static nir_def *
+xr_plane_read(const struct call *call, const struct tex *first, const struct tex *second,
+              nir_def *color, const struct planes_conversion *conversion)
+{
+   nir_builder *b = call->b;
+   struct tex size = {.op = nir_texop_txs, .texture = first->texture, .lod = nir_imm_int(b, 0)};
+   nir_def *extent = nir_trim_vector(b, emit(call, &size), 2);
+   nir_def *inside = nir_ball(b, nir_ult(b, first->coord, extent));
+   inside = nir_iand(b, inside, nir_ieq_imm(b, first->lod, 0));
+   nir_def *rgba = xr_planes_color(b, color, emit(call, second), conversion, true);
+   return nir_bcsel(b, inside, rgba, nir_imm_zero(b, 4, 32));
+}
+
 /* A two-plane texture's texel from its planes' UNORM values, as samples
  * filter them: in whole steps, then planes_color. */
 static nir_def *
@@ -903,6 +923,86 @@ stela_air_planes_rgba(nir_builder *b, nir_def *first, nir_def *second, nir_def *
 {
    struct planes_conversion c = planes_conversion(b, planes);
    return planes_rgba(b, first, second, &c);
+}
+
+/* Vulkan's fixed border colors supply codes 0 and 1023. Their difference
+ * gives a weighted sample's border coverage, independent of the texels'
+ * colors or alpha. With min or max reduction, differing results indicate
+ * that the border can change the result. */
+static nir_def *
+xr_border_color(nir_builder *b, nir_def *first, nir_def *opposite, nir_def *alpha, nir_def *flags,
+                const struct planes_conversion *c)
+{
+   nir_def *border = nir_iand_imm(b, flags, STELA_AIR_XR_BORDER_COLOR);
+   nir_def *white_border = nir_ieq_imm(b, border, STELA_AIR_XR_BORDER_WHITE);
+   nir_def *black = nir_trim_vector(b, nir_bcsel(b, white_border, opposite, first), 3);
+   nir_def *white = nir_trim_vector(b, nir_bcsel(b, white_border, first, opposite), 3);
+   nir_def *border_code = nir_bcsel(b, white_border, nir_imm_float(b, 894.0f / 1023.0f),
+                                                    nir_imm_float(b, 384.0f / 1023.0f));
+   nir_def *weighted = nir_inot(b, nir_test_mask(b, flags, STELA_AIR_XR_BORDER_MIN |
+                                                           STELA_AIR_XR_BORDER_MAX));
+   nir_def *average = nir_flrp(b, black, white, border_code);
+
+   nir_def *minimum = nir_test_mask(b, flags, STELA_AIR_XR_BORDER_MIN);
+   nir_def *extreme = nir_bcsel(b, minimum, nir_fmin(b, white, border_code),
+                                            nir_fmax(b, black, border_code));
+   extreme = nir_bcsel(b, nir_flt(b, black, white), extreme, black);
+
+   /* Apply the sRGB border in linear light. Recover the average code of
+    * only the interior taps before decoding, then mix in the border. */
+   nir_def *srgb_average = nir_iand(b, weighted, c->xr_srgb);
+   nir_def *coverage = nir_fsat(b, nir_fsub(b, nir_channel(b, white, 0), nir_channel(b, black, 0)));
+   nir_def *inside = nir_fadd_imm(b, nir_fneg(b, coverage), 1.0f);
+   nir_def *interior =
+      nir_fsat(b, nir_fdiv(b, black, nir_fmax(b, inside, nir_imm_float(b, 0x1p-24f))));
+   nir_def *code = nir_bcsel(b, srgb_average, interior, nir_bcsel(b, weighted, average, extreme));
+   nir_def *rgba = xr_planes_color(b, code, alpha, c, false);
+   nir_def *rgb = nir_trim_vector(b, rgba, 3);
+   nir_def *edge = nir_b2f32(b, white_border);
+   rgb = nir_bcsel(b, srgb_average, nir_flrp(b, rgb, edge, coverage), rgb);
+   return nir_vec4(b, nir_channel(b, rgb, 0), nir_channel(b, rgb, 1), nir_channel(b, rgb, 2),
+                   nir_channel(b, rgba, 3));
+}
+
+static nir_def *
+sample_planes(const struct call *call, const struct tex *first, const struct tex *second,
+              const struct planes_conversion *conversion)
+{
+   const struct stela_air_texture_context *c = call->c;
+   nir_builder *b = call->b;
+   nir_def *color = emit(call, first);
+   nir_def *other = emit(call, second);
+   nir_def *rgba = planes_rgba(b, color, other, conversion);
+   if (!c->options->bind_xr_border)
+      return rgba;
+   struct tex peer = *first;
+   nir_def *flags;
+   peer.sampler = c->options->bind_xr_border(b, call->sampler, call->sampler_id, &flags,
+                                            c->options->binding_data);
+   if (!peer.sampler)
+      return rgba;
+   nir_def *border = nir_iand(b, conversion->xr, nir_ine_imm(b, flags, 0));
+   nir_block *blocks[4];
+   if (!c->branch(c->translator, border, blocks))
+      return NULL;
+   nir_def *opposite = emit(call, &peer);
+   /* The alpha plane is stored in R, where opaque black supplies zero.
+    * Its opposite sampler supplies the required alpha of one. */
+   nir_def *kind = nir_iand_imm(b, flags, STELA_AIR_XR_BORDER_COLOR);
+   nir_block *alpha_blocks[4];
+   if (!c->branch(c->translator, nir_ieq_imm(b, kind, STELA_AIR_XR_BORDER_OPAQUE_BLACK),
+                  alpha_blocks))
+      return NULL;
+   struct tex alpha_peer = *second;
+   alpha_peer.sampler = peer.sampler;
+   nir_def *opaque = emit(call, &alpha_peer);
+   c->branch_else(c->translator, alpha_blocks);
+   nir_def *alpha = c->branch_join(c->translator, alpha_blocks, opaque, other);
+   if (!alpha)
+      return NULL;
+   nir_def *corrected = xr_border_color(b, color, opposite, alpha, flags, conversion);
+   c->branch_else(c->translator, blocks);
+   return c->branch_join(c->translator, blocks, corrected, rgba);
 }
 
 /* The inverse: an RGB color's first-plane value and its second plane's
@@ -1074,7 +1174,9 @@ sample(struct call *call, enum operation op, nir_def **result)
       struct tex second = t;
       if (!(second.texture = bind_texture(call, descriptor_type(call->texture), true, NULL)))
          return false;
-      nir_def *combined = planes_rgba(call->b, emit(call, &t), emit(call, &second), &conversion);
+      nir_def *combined = sample_planes(call, &t, &second, &conversion);
+      if (!combined)
+         return false;
       c->branch_else(c->translator, blocks);
       nir_def *single = one_sample(call, &t, compare);
       if (!single || !(value = c->branch_join(c->translator, blocks, combined, single)))
@@ -1482,7 +1584,7 @@ read_texel(struct call *call, nir_def **result)
                          planes_upsampled(call, &second, coord, planes, &conversion), &conversion);
          /* An extended-range texture's planes hold a texel each. */
          combined = nir_bcsel(b, conversion.xr,
-                              xr_planes_color(b, first, emit(call, &second), &conversion, true),
+                              xr_plane_read(call, &t, &second, first, &conversion),
                               combined);
          c->branch_else(c->translator, blocks);
          if (!(value = c->branch_join(c->translator, blocks, combined, emit(call, &t))))

@@ -221,6 +221,14 @@ pub fn set_host(tree: &mut DeviceTree, index: usize, record: Vec<u8>) -> Result<
     tree.set_property(&format!("{ARM_IO}/stela-gpu{index}"), HOST_PROPERTY, record)
 }
 
+/// Advertise the bound GPU's PCI identity on the gate nub, the accelerator's
+/// IOService parent. Metal clients such as Dawn read these as four-byte data.
+pub fn set_pci_ids(tree: &mut DeviceTree, index: usize, vendor: u16, device: u16) -> Result<()> {
+    let path = format!("{ARM_IO}/stela-gpu{index}");
+    tree.set_property(&path, "vendor-id", u32::from(vendor).to_le_bytes().to_vec())?;
+    tree.set_property(&path, "device-id", u32::from(device).to_le_bytes().to_vec())
+}
+
 /// `name`'s value as records of `count` little-endian `u64`s.
 fn quads(node: &Node, name: &str, count: usize) -> Option<Vec<Vec<u64>>> {
     let value = &node.property(name)?.value;
@@ -340,6 +348,23 @@ mod tests {
         assert_eq!(second.physical, first.physical - WINDOW);
         assert_eq!(second.irq, first.irq + 1);
         assert!(tree.node("/arm-io/stela-gpu1").is_some());
+    }
+
+    #[test]
+    fn each_gate_reports_its_bound_gpus_pci_ids_as_four_byte_data() {
+        let mut tree = tree(Vec::new());
+        place_gpu_gate(&mut tree, 0, WINDOW).unwrap();
+        place_gpu_gate(&mut tree, 1, WINDOW).unwrap();
+
+        set_pci_ids(&mut tree, 0, 0x10de, 0x2f04).unwrap();
+        set_pci_ids(&mut tree, 1, 0x1002, 0x744c).unwrap();
+
+        let first = tree.node("/arm-io/stela-gpu0").unwrap();
+        let second = tree.node("/arm-io/stela-gpu1").unwrap();
+        assert_eq!(first.property("vendor-id").unwrap().value, [0xde, 0x10, 0, 0]);
+        assert_eq!(first.property("device-id").unwrap().value, [0x04, 0x2f, 0, 0]);
+        assert_eq!(second.property("vendor-id").unwrap().value, [0x02, 0x10, 0, 0]);
+        assert_eq!(second.property("device-id").unwrap().value, [0x4c, 0x74, 0, 0]);
     }
 
     #[test]

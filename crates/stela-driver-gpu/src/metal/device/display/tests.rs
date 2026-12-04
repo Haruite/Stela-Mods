@@ -84,7 +84,7 @@ fn double(bytes: &[u8], at: u32) -> u64 {
 #[test]
 fn a_frame_is_composed_into_the_shared_buffer_from_the_layers_guest_pages() {
     let mut device = device_on(MockBackend::new());
-    let scanout = device.import_scanout(7, 64 * 8).unwrap();
+    let scanout = device.import_scanout(&mut Some(7), 64 * 8).unwrap();
     let (&memory, &(fd, bytes)) = device.backend.dma_bufs.iter().next().unwrap();
     assert_eq!((fd, bytes), (7, 512), "the dma-buf, whole");
     let serial = device
@@ -148,7 +148,7 @@ fn a_frame_is_composed_into_the_shared_buffer_from_the_layers_guest_pages() {
 #[test]
 fn a_two_plane_layer_reads_its_alpha_plane() {
     let mut device = device_on(MockBackend::new());
-    let scanout = device.import_scanout(7, 64 * 8).unwrap();
+    let scanout = device.import_scanout(&mut Some(7), 64 * 8).unwrap();
     let mut two_plane = layer();
     two_plane.format = ComposeFormat::Xr10A8;
     assert!(matches!(
@@ -174,14 +174,14 @@ fn a_two_plane_layer_reads_its_alpha_plane() {
 #[test]
 fn what_lies_outside_its_memory_is_refused_before_anything_runs() {
     let mut device = device_on(MockBackend::new());
-    let scanout = device.import_scanout(7, 64 * 4).unwrap();
+    let scanout = device.import_scanout(&mut Some(7), 64 * 4).unwrap();
     // Row 4 ends past the 256 bytes.
     assert!(
         device
             .compose_display(&scanout, &frame(vec![layer()]))
             .is_err()
     );
-    let scanout = device.import_scanout(8, 64 * 8).unwrap();
+    let scanout = device.import_scanout(&mut Some(8), 64 * 8).unwrap();
     let mut early = layer();
     early.color.origin = -1;
     let mut late = layer();

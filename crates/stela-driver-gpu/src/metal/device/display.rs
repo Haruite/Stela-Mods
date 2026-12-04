@@ -105,12 +105,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         core::mem::take(&mut self.display_copies)
     }
 
-    /// Imports the dma-buf `fd` of `bytes`, a display's scanout buffer.
-    /// The driver owns `fd` once this succeeds, and after an error once
-    /// the memory was imported but no buffer could be placed on it.
-    pub fn import_scanout(&mut self, fd: i32, bytes: u64) -> Result<ScanoutBuffer> {
+    /// Imports a display's scanout dma-buf. Clears `fd` as soon as the
+    /// backend takes ownership, even if placing the buffer then fails.
+    pub fn import_scanout(&mut self, fd: &mut Option<i32>, bytes: u64) -> Result<ScanoutBuffer> {
         self.ensure_admission()?;
-        let memory = self.backend.import_dma_buf(fd, bytes)?;
+        let descriptor = (*fd).ok_or(Error::Invalid("a scanout has a dma-buf descriptor"))?;
+        let memory = self.backend.import_dma_buf(descriptor, bytes)?;
+        *fd = None;
         self.book_memory(memory, bytes, || format!("scanout buffer of {bytes} bytes"));
         let (buffer, address) = self.addressed(memory, bytes)?;
         Ok(ScanoutBuffer {

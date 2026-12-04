@@ -337,7 +337,8 @@ impl Ans {
         irq: Option<AicInput>,
         geometry: QueueGeometry,
     ) -> Result<Self> {
-        let medium = Medium::new(backing, namespaces)?;
+        let mut medium = Medium::new(backing, namespaces)?;
+        medium.mask_empty_panic_logs();
         let features = Self::default_features(&medium);
         Ok(Self {
             lifecycle: LifecycleState {

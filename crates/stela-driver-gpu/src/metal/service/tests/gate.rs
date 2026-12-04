@@ -9,6 +9,7 @@ use crate::metal::{
         wire::{self, GateCall, NegotiateRequest, NegotiateResponse, Operation, Span, Status},
     },
 };
+use alloc::vec::Vec;
 use core::{
     mem::size_of,
     num::NonZeroU64,
@@ -485,6 +486,13 @@ fn device_loss_is_latched_and_wakes_waiters_only_once() {
     assert!(service.signaled());
     assert!(service.device().is_lost());
     assert!(!service.signaled());
+    let completion_errors = service
+        .refused
+        .iter()
+        .filter(|reason| reason.starts_with("completion poll failed:"))
+        .collect::<Vec<_>>();
+    assert_eq!(completion_errors.len(), 1);
+    assert!(completion_errors[0].contains("DeviceLost"));
     // The backend's injected error was one-shot. Later successful queries
     // must not make this device's old identities usable again.
     assert_eq!(service.connect().unwrap_err().status, Status::DeviceLost);
@@ -1040,10 +1048,8 @@ fn upkeep_leaves_the_outside_lock_to_its_holder() {
     assert_eq!(shared.upkeep(), 2);
 }
 
-/// With a completion marker, the serial the GPU wrote after a submission's
-/// work is published by whichever processor next advances the gate or polls:
-/// no driver query, no interrupt, no turn. A lost device's marker is read
-/// no more.
+/// The gate can publish submissions preceding the marker without a driver
+/// query. The marked submission needs confirmation from the waiter.
 #[test]
 fn the_completion_marker_publishes_without_the_driver_or_an_interrupt() {
     let mut backend = MockBackend::new();
@@ -1054,6 +1060,7 @@ fn the_completion_marker_publishes_without_the_driver_or_an_interrupt() {
     let first = gate_call(&mut memory, Operation::Poll, &[], 16);
     GateService::serve(&shared, connection, first, &mut memory).unwrap();
     commit_shared(&shared, connection);
+    commit_shared(&shared, connection);
     let marker = {
         let mut turn = shared.try_turn().unwrap();
         let backend = turn.device().backend();
@@ -1063,7 +1070,7 @@ fn the_completion_marker_publishes_without_the_driver_or_an_interrupt() {
         assert!(fill.clone().any(|command| matches!(
             command,
             crate::metal::vulkan::command::Command::FillBuffer {
-                data: 1,
+                data: 2,
                 size: 4,
                 ..
             }
@@ -1072,7 +1079,7 @@ fn the_completion_marker_publishes_without_the_driver_or_an_interrupt() {
     };
     assert!(GateService::awaits_completion(&shared));
     assert!(!GateService::signaled(&shared), "the GPU wrote nothing yet");
-    // A query would fail: only the marker can say it completed.
+    // Until the waiter confirms completion, a query would fail.
     shared
         .try_turn()
         .unwrap()
@@ -1081,15 +1088,30 @@ fn the_completion_marker_publishes_without_the_driver_or_an_interrupt() {
         .semaphore_error = Some(crate::metal::error::Error::DeviceLost);
     // SAFETY: the backend's box lives as long as the service.
     unsafe { &*marker }.store(1, Ordering::SeqCst);
-    assert!(GateService::signaled(&shared), "seen from the marker");
-    assert!(!GateService::awaits_completion(&shared));
+    assert!(!GateService::signaled(&shared));
+    unsafe { &*marker }.store(2, Ordering::SeqCst);
+    assert!(GateService::signaled(&shared), "the earlier submission is done");
+    assert!(GateService::awaits_completion(&shared));
     let woken = gate_call(&mut memory, Operation::Poll, &[], 16);
     GateService::serve(&shared, connection, woken, &mut memory).unwrap();
     assert_eq!(polled(&mut memory, woken), 1);
+
+    {
+        let mut turn = shared.try_turn().unwrap();
+        let backend = turn.device().backend();
+        backend.semaphore_error = None;
+        backend.finish();
+    }
+    shared.completed_through(0, 2);
+    assert!(GateService::signaled(&shared));
+    assert!(!GateService::awaits_completion(&shared));
+    let woken = gate_call(&mut memory, Operation::Poll, &[], 16);
+    GateService::serve(&shared, connection, woken, &mut memory).unwrap();
+    assert_eq!(polled(&mut memory, woken), 2);
     // A lost device's marker is cleared before any turn can replace it.
     shared.try_turn().unwrap().device().mark_lost();
     drop(shared.try_turn());
-    assert!(shared.marker_value().is_none());
+    assert!(shared.marker_completed_serial().is_none());
 }
 
 /// A `NewLibrary` call for the library at `data`.

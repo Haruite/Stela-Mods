@@ -216,7 +216,7 @@ nir_deref_instr *stela_metal_bind_sampler_id(nir_builder *b, nir_def *id, bool i
    (void)stage;
    nir_def *index = id_half(b, id, integer);
    if (integer)
-      index = nir_iand_imm(b, index, STELA_METAL_SAMPLER_PIXELS - 1);
+      index = nir_iand_imm(b, index, STELA_METAL_SAMPLER_INDEX_MASK);
    return heap_element(b, index, STELA_METAL_HEAP_SAMPLERS, glsl_bare_sampler_type(),
                        nir_var_uniform);
 }
@@ -347,17 +347,42 @@ nir_deref_instr *stela_metal_bind_sampler(nir_builder *b, const struct stela_air
       b, table_id(b, stage, STELA_METAL_TABLE_SAMPLERS + 8u * sampler->index), integer, stage);
 }
 
+static nir_def *
+sampler_id(nir_builder *b, const struct stela_air_sampler *sampler, nir_def *id, void *stage)
+{
+   if (id)
+      return id;
+   if (sampler->index >= STELA_METAL_SAMPLERS)
+      return NULL;
+   return table_id(b, stage, STELA_METAL_TABLE_SAMPLERS + 8u * sampler->index);
+}
+
 /* The high half of the MTLResourceID a sampler query names, or NULL for a
  * bad binding. */
 static nir_def *
 sampler_flags(nir_builder *b, const struct stela_air_sampler *sampler, nir_def *id, void *stage)
 {
-   if (!id) {
-      if (sampler->index >= STELA_METAL_SAMPLERS)
-         return NULL;
-      id = table_id(b, stage, STELA_METAL_TABLE_SAMPLERS + 8u * sampler->index);
-   }
-   return id_half(b, id, true);
+   id = sampler_id(b, sampler, id, stage);
+   return id ? id_half(b, id, true) : NULL;
+}
+
+nir_deref_instr *stela_metal_bind_xr_border(nir_builder *b, const struct stela_air_sampler *sampler,
+                                            nir_def *id, nir_def **flags, void *stage)
+{
+   id = sampler_id(b, sampler, id, stage);
+   if (!id)
+      return NULL;
+   nir_src source = nir_src_for_ssa(id);
+   if (nir_src_is_const(source) &&
+       !((nir_src_as_uint(source) >> 32) & STELA_METAL_SAMPLER_XR_BORDER_MASK))
+      return NULL;
+   nir_def *high = nir_iand_imm(b, id_half(b, id, true), STELA_METAL_SAMPLER_XR_BORDER_MASK);
+   *flags = nir_ushr_imm(b, high, STELA_METAL_SAMPLER_XR_BORDER_SHIFT);
+   /* The descriptor may be speculated while lowering derivatives. */
+   nir_def *low = id_half(b, id, false);
+   nir_def *index = nir_bcsel(b, nir_ine_imm(b, high, 0), nir_iadd_imm(b, low, 1), low);
+   return heap_element(b, index, STELA_METAL_HEAP_SAMPLERS, glsl_bare_sampler_type(),
+                       nir_var_uniform);
 }
 
 nir_def *stela_metal_sampler_never(nir_builder *b, const struct stela_air_sampler *sampler,

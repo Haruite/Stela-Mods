@@ -421,6 +421,11 @@ enum stela_metal_average_format {
 #define STELA_METAL_SAMPLER_CUBIC 0x40000000u
 #define STELA_METAL_SAMPLER_MIPPED 0x20000000u
 #define STELA_METAL_SAMPLER_PIXELS 0x10000000u
+/* XR border flags below the other sampler flags, above the integer index.
+ * The opposite border descriptor immediately follows the float sampler. */
+#define STELA_METAL_SAMPLER_XR_BORDER_SHIFT 24u
+#define STELA_METAL_SAMPLER_XR_BORDER_MASK 0x0f000000u
+#define STELA_METAL_SAMPLER_INDEX_MASK 0x00ffffffu
 enum stela_metal_heap_array {
    STELA_METAL_HEAP_SAMPLED_IMAGES,
    STELA_METAL_HEAP_STORAGE_IMAGES,
@@ -511,6 +516,11 @@ nir_def *stela_metal_texture_filter_class(nir_builder *b, const struct stela_air
  * the sampler's MTLResourceID carries. */
 nir_def *stela_metal_sampler_filter(nir_builder *b, const struct stela_air_sampler *sampler,
                                     nir_def *id, void *stage);
+
+/* stela_air_bind_xr_border: the float sampler immediately after the
+ * normal one, if its XR border flags are set. */
+nir_deref_instr *stela_metal_bind_xr_border(nir_builder *b, const struct stela_air_sampler *sampler,
+                                            nir_def *id, nir_def **flags, void *stage);
 
 /* stela_air_sampler_query: whether the sampler's MTLResourceID carries
  * STELA_METAL_SAMPLER_NEVER. */

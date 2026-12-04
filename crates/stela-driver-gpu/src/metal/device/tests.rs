@@ -120,9 +120,8 @@ fn devices_without_unified_image_layouts_are_served() {
     device_on(backend);
 }
 
-/// A guest's poll takes the completion marker's serial as the timeline: no
-/// driver query, whether or not the marker shows something new; without a
-/// marker the driver is asked as before.
+/// A guest can poll from the marker without a driver query. The marked
+/// submission remains in flight until a later marker or its timeline signal.
 #[test]
 fn a_marked_poll_needs_no_driver_query() {
     use core::sync::atomic::{AtomicU32, Ordering};
@@ -140,21 +139,19 @@ fn a_marked_poll_needs_no_driver_query() {
         .as_ref()
         .unwrap()
         .store(first as u32, Ordering::SeqCst);
-    assert_eq!(device.poll_marked(), Ok(first));
-    assert_eq!(device.reached_for(0), first);
+    assert_eq!(device.poll_marked(), Ok(0));
+    assert_eq!(device.reached_for(0), 0);
     device
         .backend()
         .marker
         .as_ref()
         .unwrap()
         .store(second as u32, Ordering::SeqCst);
-    assert_eq!(device.poll_marked(), Ok(second));
+    assert_eq!(device.poll_marked(), Ok(first));
+    assert_eq!(device.reached_for(0), first);
     assert!(!device.is_lost());
-    // The driver was never asked: its error is still waiting.
-    assert_eq!(device.poll(), Ok(second), "nothing in flight to ask about");
-    let third = submit(&mut device);
+    // The marked submission still needs confirmation from the driver.
     assert_eq!(device.poll(), Err(Error::DeviceLost));
-    assert!(third > second);
 }
 
 /// A marked poll tells the backend which submissions finished, so it frees
@@ -181,17 +178,10 @@ fn a_marked_poll_lets_the_backend_recycle_finished_submissions() {
             .store(serial as u32, Ordering::SeqCst)
     };
     mark(&mut device, first);
-    assert_eq!(device.poll_marked(), Ok(first));
-    assert!(
-        device
-            .backend()
-            .passed
-            .iter()
-            .all(|&(_, value)| value < first),
-        "the marked submission may still run"
-    );
+    assert_eq!(device.poll_marked(), Ok(0));
+    assert!(device.backend().passed.is_empty());
     mark(&mut device, second);
-    assert_eq!(device.poll_marked(), Ok(second));
+    assert_eq!(device.poll_marked(), Ok(first));
     let passed = device.backend().passed.clone();
     assert_eq!(passed.last().map(|&(_, value)| value), Some(first));
     assert!(
@@ -223,6 +213,7 @@ fn a_marked_poll_with_late_work_asks_only_for_the_late_timeline() {
     // The later command buffer completes; the held one is released after
     // it, so it completes on the late timeline.
     device.backend().finish();
+    assert_eq!(device.poll(), Ok(later));
     let store = |device: &mut TestDevice, serial: u64| {
         device
             .backend()
@@ -254,7 +245,10 @@ fn a_marked_poll_with_late_work_asks_only_for_the_late_timeline() {
 
 #[test]
 fn destruction_waits_for_submitted_work() {
-    let mut device = device();
+    use core::sync::atomic::{AtomicU32, Ordering};
+    let mut backend = MockBackend::new();
+    backend.marker = Some(alloc::boxed::Box::new(AtomicU32::new(0)));
+    let mut device = device_on(backend);
     let buffer = device
         .new_buffer(4096, options(StorageMode::Shared))
         .unwrap();
@@ -269,6 +263,15 @@ fn destruction_waits_for_submitted_work() {
         device.backend().destroyed.is_empty(),
         "the GPU may still read it"
     );
+    device
+        .backend()
+        .marker
+        .as_ref()
+        .unwrap()
+        .store(serial as u32, Ordering::SeqCst);
+    assert_eq!(device.poll_marked(), Ok(0));
+    assert!(device.backend().destroyed.is_empty());
+    assert_eq!(device.current_allocated_size(), 4096);
     complete(&mut device, serial);
     assert_eq!(device.current_allocated_size(), 0);
     assert!(device.backend().destroyed.contains(&Object::Memory(memory)));
@@ -585,6 +588,50 @@ fn texture_buffers_and_linear_textures_alias_their_buffer() {
     );
     device.destroy_texture(texel).unwrap();
     device.destroy_buffer(buffer).unwrap();
+}
+
+#[test]
+fn a_texel_buffer_view_survives_other_connections_submitted_work() {
+    let mut device = device();
+    let made = device.submitted_serial();
+    let shared = options(StorageMode::Shared);
+    let buffer = device.new_buffer(4096, shared).unwrap();
+    let descriptor = TextureDescriptor {
+        texture_type: TextureType::TextureBuffer,
+        width: 1024,
+        height: 1,
+        options: shared,
+        ..texture(PixelFormat::R32Float, TextureUsage::SHADER_READ)
+    };
+    let texel = device
+        .new_texture_from_buffer(buffer, &descriptor, 0, 4096)
+        .unwrap();
+    let backing = Object::Buffer(device.buffer(buffer).unwrap().buffer);
+    let view = device
+        .backend()
+        .descriptors
+        .iter()
+        .find_map(|(_, descriptor)| match descriptor {
+            Descriptor::UniformTexelBuffer(view) => Some(Object::BufferView(*view)),
+            _ => None,
+        })
+        .unwrap();
+
+    let serial = device.commit_for(2, device.new_command_buffer()).unwrap();
+    release_as(&mut device, 1, made, |device| {
+        device.destroy_texture(texel)?;
+        device.destroy_buffer(buffer)
+    })
+    .unwrap();
+
+    device.poll().unwrap();
+    for object in [view, backing] {
+        assert!(!device.backend().destroyed.contains(&object));
+    }
+    complete(&mut device, serial);
+    for object in [view, backing] {
+        assert!(device.backend().destroyed.contains(&object));
+    }
 }
 
 #[test]
@@ -3649,6 +3696,7 @@ fn a_device_out_of_memory_frees_at_once_what_work_in_flight_never_read() {
     // The note's first failure gave up the scratch chunk; take it back.
     let pass = imageblock_pass(&mut device);
     complete(&mut device, pass);
+    let released = device.submitted_serial();
     for texture in textures.drain(..2) {
         device.destroy_texture(texture).unwrap();
     }
@@ -3671,6 +3719,14 @@ fn a_device_out_of_memory_frees_at_once_what_work_in_flight_never_read() {
             "it freed recycled=128M chunks=16M released=0M and tried again, which succeeded"
         ),
         "{note}"
+    );
+    let report = device.memory_book_report();
+    assert!(
+        report.iter().any(|line| {
+            line.contains("image memory of a 4096x4096 Rgba8Unorm texture")
+                && line.contains(&alloc::format!("released at serial {released} "))
+        }),
+        "{report:?}"
     );
     complete(&mut device, running);
 }
@@ -4914,6 +4970,56 @@ fn a_wait_nothing_promises_holds_only_its_queue() {
     assert!(behind > held && !device.holds());
 }
 
+#[test]
+fn a_held_queue_does_not_mark_iosurface_rows_current_for_another_queue() {
+    let mut device = device_on(MockBackend::new());
+    let shared = options(StorageMode::Shared);
+    let rows = device.new_buffer(16 * 1024, shared).unwrap();
+    let descriptor = TextureDescriptor {
+        width: 65,
+        height: 48,
+        options: shared,
+        ..texture(PixelFormat::Bgra8Unorm, TextureUsage::SHADER_READ)
+    };
+    let view = device
+        .new_texture_from_buffer(rows, &descriptor, 0, 336)
+        .unwrap();
+    assert!(device.has_aligned_copy(view));
+
+    let read = |device: &mut TestDevice, queue, seed| {
+        let mut commands = device.new_command_buffer();
+        commands.surfaces.push(super::SurfaceNote {
+            texture: Some(view),
+            surface: 1,
+            seed,
+        });
+        device.commit_on(1, queue, commands).unwrap();
+    };
+    let refreshed = |device: &mut TestDevice| {
+        device.backend().submissions.last().unwrap()[0]
+            .commands
+            .iter()
+            .any(|command| matches!(command, Command::CopyBufferToImage { .. }))
+    };
+
+    read(&mut device, 0, 2);
+    assert!(refreshed(&mut device));
+    let (event, _) = hold_for_event(&mut device, 1);
+    let submitted = device.backend().submissions.len();
+    read(&mut device, 0, 3);
+    assert_eq!(device.backend().submissions.len(), submitted);
+
+    read(&mut device, 1, 3);
+    assert_eq!(device.backend().submissions.len(), submitted + 1);
+    assert!(refreshed(&mut device), "the held queue has not copied seed 3");
+    read(&mut device, 1, 3);
+    assert!(!refreshed(&mut device), "the submitted copy is cached");
+
+    device.set_signaled_value(event, 1).unwrap();
+    assert!(!device.holds());
+    assert!(refreshed(&mut device), "the held queue keeps its own refresh");
+}
+
 /// Two queues whose waits each need the other's held segment stay held:
 /// nothing promises either value. A third queue and another connection run.
 #[test]
@@ -5924,6 +6030,44 @@ fn a_released_heap_waits_for_all_work_running_at_its_release() {
         )),
         "{report:?}"
     );
+}
+
+#[test]
+fn a_heap_image_mapping_stays_until_other_submitted_work_finishes() {
+    let mut device = device_on(MockBackend::new());
+    let timeline = device.timeline;
+    let made = device.submitted_serial();
+    let private = options(StorageMode::Private);
+    let heap = device
+        .new_heap(&HeapDescriptor {
+            size: 1 << 20,
+            options: private,
+            heap_type: HeapType::Automatic,
+            sparse_page_size: SparsePageSize::Size64,
+        })
+        .unwrap();
+    let descriptor = TextureDescriptor {
+        options: private,
+        ..texture(PixelFormat::Rgba16Float, TextureUsage::SHADER_READ)
+    };
+    let texture = device.new_heap_texture(heap, &descriptor, None).unwrap();
+    let image = Object::Image(device.texture_image(texture).unwrap());
+    let other = device.commit_for(2, device.new_command_buffer()).unwrap();
+    let (event, _) = hold_for_event(&mut device, 3);
+
+    release_as(&mut device, 1, made, |device| {
+        device.destroy_texture(texture)
+    })
+    .unwrap();
+    assert!(!device.backend().destroyed.contains(&image));
+    device.backend().complete(timeline, other);
+    device.poll().unwrap();
+    assert!(device.backend().destroyed.contains(&image));
+    assert!(device.holds());
+
+    device.set_signaled_value(event, 1).unwrap();
+    device.backend().finish();
+    device.poll().unwrap();
 }
 
 /// Another connection's held work keeps no memory, as before, until it is

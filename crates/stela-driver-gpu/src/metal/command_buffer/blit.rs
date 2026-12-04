@@ -230,6 +230,7 @@ impl CommandBuffer {
                 size,
             },
         });
+        self.store_surface_buffer(dst.buffer);
         Ok(())
     }
 
@@ -283,23 +284,24 @@ impl CommandBuffer {
         self.blit()?;
         if let Some(blocks) = src.blocks {
             if whole_levels(&src) {
-                return self.reorder_blocks(resolver, &dst, &src, blocks, &region, true);
+                self.reorder_blocks(resolver, &dst, &src, blocks, &region, true)?;
+            } else {
+                let (copies, _) = buffer_blocks(&dst, &src, blocks, &region)?;
+                let copies = copies.into_iter().map(BufferCopy::reversed).collect();
+                self.copy_regions(blocks.buffer, dst.buffer.buffer, copies);
             }
-            let (copies, _) = buffer_blocks(&dst, &src, blocks, &region)?;
-            let copies = copies.into_iter().map(BufferCopy::reversed).collect();
-            self.copy_regions(blocks.buffer, dst.buffer.buffer, copies);
-            return Ok(());
+        } else if let Some(arguments) = texel_arguments(&dst, &src, &region, options)? {
+            self.convert_texels(resolver, arguments, false)?;
+        } else {
+            let copy = buffer_image_copy(&dst, &src, &region, options)?;
+            self.recorder.access(TRANSFER);
+            self.recorder.push(Command::CopyImageToBuffer {
+                src: src.image,
+                dst: dst.buffer.buffer,
+                region: copy,
+            });
         }
-        if let Some(arguments) = texel_arguments(&dst, &src, &region, options)? {
-            return self.convert_texels(resolver, arguments, false);
-        }
-        let copy = buffer_image_copy(&dst, &src, &region, options)?;
-        self.recorder.access(TRANSFER);
-        self.recorder.push(Command::CopyImageToBuffer {
-            src: src.image,
-            dst: dst.buffer.buffer,
-            region: copy,
-        });
+        self.store_surface_buffer(dst.buffer.buffer);
         Ok(())
     }
 
@@ -468,6 +470,7 @@ impl CommandBuffer {
                 region,
             });
         }
+        self.store_surface_buffer(buffer.buffer);
         Ok(())
     }
 

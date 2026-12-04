@@ -1,9 +1,10 @@
 //! Keychain item keys: what `kc_wrap_data` protects for a client.
 //!
 //! **Wire.** 26A434 kernel file offsets. Both commands send variant 0, and a
-//! u64, a keybag handle, a class, a blob and a u32 the reply gives back:
+//! u64, a keybag handle, a class, a blob and a trailing u32:
 //! - KC_WRAP 0x08 (`__ipc_kc_wrap` 0x2d58c44, codec 0x2d3dffc): the key ->
-//!   wrapped key, the u32.
+//!   wrapped key, the actual protection class used to wrap it. The request
+//!   includes the initial value of this output field.
 //! - KC_UNWRAP 0x45 (`__ipc_kc_unwrap` 0x2d5c3bc, codec 0x2d46b5c): the
 //!   wrapped key -> key, a blob this model leaves empty, the u32.
 //!
@@ -43,27 +44,30 @@ impl VolumeKeys {
         }
         let _client = fields.lword()?;
         let _keybag = fields.word()?;
-        let class = fields.word()?.to_le_bytes();
+        let class = fields.word()?;
+        let class_bytes = class.to_le_bytes();
         let blob = fields.blob()?;
         let carried = fields.word()?;
         fields.end()?;
-        let wrapping = derive(&self.root, KEYCHAIN_DOMAIN, &class);
+        let wrapping = derive(&self.root, KEYCHAIN_DOMAIN, &class_bytes);
         let mut reply = Reply::default();
         if command == KC_WRAP {
             let key: &[u8; KEY_BYTES] = blob
                 .try_into()
                 .map_err(|_| refuse!("SEP keychain key is not 32 bytes"))?;
-            reply.blob(&seal_compact(&wrapping, KEYCHAIN_DOMAIN, &class, key));
+            reply.blob(&seal_compact(&wrapping, KEYCHAIN_DOMAIN, &class_bytes, key));
+            // The caller saves the returned class with the keychain item.
+            reply.word(class);
         } else {
             let wrapped: &[u8; COMPACT_SEALED_BYTES] = blob
                 .try_into()
                 .map_err(|_| refuse!("SEP wrapped keychain key is not 40 bytes"))?;
-            let key = open_compact(&wrapping, KEYCHAIN_DOMAIN, &class, wrapped)
+            let key = open_compact(&wrapping, KEYCHAIN_DOMAIN, &class_bytes, wrapped)
                 .map_err(|_| refuse!("SEP wrapped keychain key does not open"))?;
             reply.blob(key.as_slice());
             reply.blob(&[]);
+            reply.word(carried);
         }
-        reply.word(carried);
         self.report(UNBOUND, notes);
         Ok(reply.0)
     }

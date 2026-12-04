@@ -1,11 +1,11 @@
-use super::{MockBackend, MockCompiler, service};
+use super::{MockBackend, MockCompiler, device_on, service};
 use crate::metal::{
     binding::ComposeFormat,
     device::display::{DisplayFrame, DisplayLayer, DisplayPlane},
     error::Error,
     service::{ServiceHost, SharedService},
 };
-use alloc::vec;
+use alloc::{boxed::Box, vec};
 use stela_contracts::gate::MemoryRange;
 
 type Shared = SharedService<MockBackend, MockCompiler>;
@@ -52,7 +52,9 @@ fn frame() -> DisplayFrame {
 #[test]
 fn a_display_composition_completes_as_the_gpu_finishes_it() {
     let shared = Shared::new(service(), HOST);
-    let target = shared.share_scanouts(&[(3, 128), (4, 128)]).unwrap();
+    let mut buffers = [(Some(3), 128), (Some(4), 128)];
+    let target = shared.share_scanouts(&mut buffers).unwrap().unwrap();
+    assert_eq!(buffers, [(None, 128), (None, 128)]);
     assert_eq!(target.len(), 2);
     let (serial, copied) = shared.compose_display(&target, 1, &frame()).unwrap();
     assert_eq!(copied, 0);
@@ -74,7 +76,10 @@ fn a_display_composition_completes_as_the_gpu_finishes_it() {
 #[test]
 fn a_busy_service_refuses_a_composition_past_the_wait_bound() {
     let shared = Shared::new(service(), HOST);
-    let target = shared.share_scanouts(&[(3, 128)]).unwrap();
+    let target = shared
+        .share_scanouts(&mut [(Some(3), 128)])
+        .unwrap()
+        .unwrap();
     shared.set_wait_bound(1);
     let held = shared.try_turn().unwrap();
     assert!(matches!(
@@ -86,5 +91,35 @@ fn a_busy_service_refuses_a_composition_past_the_wait_bound() {
         Some(false),
         "a held service is not waited for"
     );
+    let mut buffers = [(Some(4), 128)];
+    assert!(shared.share_scanouts(&mut buffers).is_none());
     drop(held);
+    assert_eq!(buffers, [(Some(4), 128)]);
+}
+
+#[test]
+fn a_reopened_device_imports_scanout_buffers_again() {
+    let service = service().with_reopen(Box::new(|| Ok(device_on(MockBackend::new()))));
+    let shared = Shared::new(service, HOST);
+    let mut buffers = [(Some(3), 128)];
+    let first = shared.share_scanouts(&mut buffers).unwrap().unwrap();
+    let generation = shared.display_generation();
+
+    shared.try_turn().unwrap().device().mark_lost();
+    buffers[0].0 = Some(4);
+    assert!(matches!(
+        shared.share_scanouts(&mut buffers),
+        Some(Err(Error::DeviceLost))
+    ));
+    assert_eq!(buffers, [(Some(4), 128)]);
+
+    shared.try_turn().unwrap().connect().unwrap();
+    assert_ne!(shared.display_generation(), generation);
+    assert!(matches!(
+        shared.compose_display(&first, 0, &frame()),
+        Err(Error::DeviceLost)
+    ));
+    let reopened = shared.share_scanouts(&mut buffers).unwrap().unwrap();
+    assert_eq!(buffers, [(None, 128)]);
+    assert!(shared.compose_display(&reopened, 0, &frame()).is_ok());
 }

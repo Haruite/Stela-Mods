@@ -1642,7 +1642,7 @@ shared_semantics(void)
    }
 }
 
-static void
+static struct stela_air_error
 shared_refusal(const char *body, const char *extra, enum stela_air_error_kind expected)
 {
    LLVMMemoryBufferRef input = shared_bitcode(body, false, extra);
@@ -1653,6 +1653,7 @@ shared_refusal(const char *body, const char *extra, enum stela_air_error_kind ex
       fprintf(stderr, "shared refusal wanted%u got%u: %s\n", expected, error.kind, error.detail);
    CHECK(!nir && error.kind == expected && error.detail[0]);
    LLVMDisposeMemoryBuffer(input);
+   return error;
 }
 
 static void
@@ -3135,6 +3136,9 @@ shared_reflection_tests(void)
       "@s = internal addrspace(3) global half undef, align 2\n",
       /* Apple's compiler zeroes atomics, which Metal leaves undefined. */
       "@s = internal addrspace(3) global [2 x {i32}] zeroinitializer, align 4\n",
+      /* Dawn emits a defined external constant in the constant address space. */
+      "@s = addrspace(2) constant i32 0, align 4\n",
+      "@s = addrspace(2) constant [4 x i32] zeroinitializer, align 16\n",
    };
    for (unsigned i = 0; i < ARRAY_SIZE(good); i++)
       shared_reflection_case(good[i], true);
@@ -3153,9 +3157,20 @@ shared_reflection_tests(void)
       "@s = internal addrspace(3) global {i32,ptr} undef, align 8\n",
       "@s = internal addrspace(3) global i1 undef, align 1\n",
       "@s = internal addrspace(3) global <8 x i32> undef, align 32\n",
+      "@s = external addrspace(2) constant i32\n",
+      "@s = addrspace(2) global i32 0, align 4\n",
+      "@s = addrspace(2) constant i32 1, align 4\n",
    };
    for (unsigned i = 0; i < ARRAY_SIZE(bad); i++)
       shared_reflection_case(bad[i], false);
+   const char *diagnostics[] = {
+      "address_space=1 ", "constant=1 ", "initializer=missing ", "thread_local=1 ",
+      "external_init=1 ", "initializer=value ", "initializer=poison ", "section=1 ",
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(diagnostics); i++) {
+      struct stela_air_error error = shared_refusal("ret void\n", bad[i], STELA_AIR_TARGET);
+      CHECK(strstr(error.detail, diagnostics[i]));
+   }
    shared_refusal("ret void\n", bad[8], STELA_AIR_TARGET);
    /* Recursion/count are bounded before target-layout size/alignment queries. */
    char nested[1024] = "@s = internal addrspace(3) global ";

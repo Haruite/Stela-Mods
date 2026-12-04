@@ -259,7 +259,7 @@ fn user_protection_binds_a_verifier_and_keeps_the_system_seal() {
 }
 
 #[test]
-fn a_verifier_checks_its_secret_without_a_vek() {
+fn a_verifier_reports_its_state_and_checks_its_secret_without_a_vek() {
     let (mut keys, _) = keys(1);
     let request = Request::new()
         .word(VERIFIER_TYPE)
@@ -270,6 +270,19 @@ fn a_verifier_checks_its_secret_without_a_vek() {
     let verifier = fields.blob().unwrap().to_vec();
     fields.end().unwrap();
     assert_eq!(verifier.len(), KEK_BYTES);
+    assert_eq!(
+        state(&mut keys, &verifier),
+        dictionary(&[
+            (b"f", number(0)),
+            (b"id", tagged(4, &[0; 16])),
+            (b"kid", tagged(4, &USER)),
+            (b"kt", number(WRAPPED_KEK as u8)),
+            (b"kv", number(1)),
+            (b"sr", tagged(4, &[0; 8])),
+        ]),
+    );
+    let short = Request::new().blob(&verifier[..KEK_BYTES - 1]);
+    assert!(send(&mut keys, GET_BLOB_STATE, 0, short, &mut Vec::new()).is_err());
     let verify = |keys: &mut VolumeKeys, secret: &[u8]| {
         let request = Request::new()
             .word(VERIFIER_TYPE)
@@ -568,37 +581,44 @@ fn a_scalable_key_unwraps_through_its_ekwk_and_its_ephemeral_key() {
 }
 
 /// A keychain command on `blob` under `class`; its reply's fields.
-fn keychain(keys: &mut VolumeKeys, command: u8, class: u32, blob: &[u8]) -> Result<Vec<u8>> {
+fn keychain(
+    keys: &mut VolumeKeys,
+    command: u8,
+    class: u32,
+    blob: &[u8],
+    carried: u32,
+) -> Result<Vec<u8>> {
     let mut request = Reply::default();
     request.lword(0x9e40_bd95_86a2_5553);
     request.word(-6i32 as u32);
     request.word(class);
     request.blob(blob);
-    request.word(0x5a);
+    request.word(carried);
     let mut fields = reply_fields(&request.0);
     keys.request(command, 0, &mut fields, &mut entropy(), &mut |_| {})
 }
 
 #[test]
-fn a_keychain_key_opens_under_the_class_that_wrapped_it() {
+fn a_keychain_key_opens_under_the_class_reported_by_wrap() {
     let (mut keys, _) = keys(1);
     let key = [7; 32];
-    let reply = keychain(&mut keys, keychain::KC_WRAP, 11, &key).unwrap();
+    let reply = keychain(&mut keys, keychain::KC_WRAP, 11, &key, 0).unwrap();
     let mut fields = reply_fields(&reply);
     let wrapped = fields.blob().unwrap().to_vec();
     assert_eq!(wrapped.len(), 40);
     assert_ne!(&wrapped[8..], key);
-    assert_eq!(fields.word().unwrap(), 0x5a);
+    let reported_class = fields.word().unwrap();
+    assert_eq!(reported_class, 11);
     fields.end().unwrap();
-    let reply = keychain(&mut keys, keychain::KC_UNWRAP, 11, &wrapped).unwrap();
+    let reply = keychain(&mut keys, keychain::KC_UNWRAP, reported_class, &wrapped, 0x5a).unwrap();
     let mut fields = reply_fields(&reply);
     assert_eq!(fields.blob().unwrap(), key);
     assert!(fields.blob().unwrap().is_empty());
     assert_eq!(fields.word().unwrap(), 0x5a);
     fields.end().unwrap();
-    assert!(keychain(&mut keys, keychain::KC_UNWRAP, 7, &wrapped).is_err());
-    assert!(keychain(&mut keys, keychain::KC_WRAP, 11, &key[1..]).is_err());
-    assert!(keychain(&mut keys, keychain::KC_UNWRAP, 11, &wrapped[1..]).is_err());
+    assert!(keychain(&mut keys, keychain::KC_UNWRAP, 7, &wrapped, 0).is_err());
+    assert!(keychain(&mut keys, keychain::KC_WRAP, 11, &key[1..], 0).is_err());
+    assert!(keychain(&mut keys, keychain::KC_UNWRAP, 11, &wrapped[1..], 0).is_err());
 }
 
 #[test]

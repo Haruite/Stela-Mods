@@ -46,7 +46,9 @@
 //!   each stall just under the limit sees about 150 ms and panics at 125.
 //!   So a spin is timed too. A PE in the kernel whose WFE spins publishes
 //!   the count its spin started at (`Slot::spin`); XNU starts its own timer
-//!   after the first hundred passes, so later. Once a spin is
+//!   after the first hundred passes, so later. The first pass already
+//!   caps the count at the age where the lease begins, so a host
+//!   pause before the next scan cannot skip that limit. Once a spin is
 //!   [`SPIN_MILLIS`] old, the count runs at most [`LEASE_MILLIS`] past any
 //!   PE with guest work's last published progress: the ceiling becomes a
 //!   lease, set ahead from the PEs' marks and renewed every half lease, so
@@ -383,10 +385,7 @@ impl SharedClock {
 
     /// The count from which the count runs on a lease, from the spins the
     /// slots show now: the oldest start plus [`SPIN_MILLIS`]. Lowered at
-    /// once; raised only if no other scan changed it meanwhile. A spin
-    /// that starts just after its slot was read shows at the next scan, a
-    /// part of the stall limit later at most, well before it is
-    /// [`SPIN_MILLIS`] old; so a spin needs no shared write to start.
+    /// once; raised only if no other scan changed it meanwhile.
     fn spin_hold(&self) -> u64 {
         let seen = self.spin_hold.0.load(Ordering::Relaxed);
         let oldest = self
@@ -432,8 +431,8 @@ impl SharedClock {
     /// The lowest limit of the PEs that look stalled at count `now`, and
     /// the lowest count at which one that does not yet could. Once a spin
     /// is [`SPIN_MILLIS`] old the limit is also a lease past every PE with
-    /// guest work's published count; the count a lease starts at is a
-    /// limit too once a scan may not come before it.
+    /// guest work's published count. Until then, the start of the lease
+    /// bounds even a count read with no intervening scan.
     fn scan(&self, now: u64) -> (u64, u64) {
         let hold = self.spin_hold();
         let stall = self.stall.load(Ordering::Relaxed);
@@ -442,18 +441,7 @@ impl SharedClock {
         let leasing = now >= hold;
         // A PE that runs again later publishes a count past `now`.
         let mut next = now.saturating_add(suspect);
-        let mut limit = UNBOUNDED;
-        if !leasing {
-            // Scans come a part of the limit apart, a look a publish part
-            // later at most: closer than that, the lease starts at its
-            // count even if no PE looks then, every PE being stopped.
-            let early = suspect + stall / PUBLISH_PARTS;
-            if hold <= now.saturating_add(early) {
-                limit = hold;
-            } else {
-                next = next.min(hold - early);
-            }
-        }
+        let mut limit = if leasing { UNBOUNDED } else { hold };
         for pe in 0..self.slots.len() {
             let count = self.slot(pe);
             if leasing && count != IDLE {
@@ -564,10 +552,32 @@ impl SharedClock {
     /// held becoming lag, so that it continues from where it was held.
     fn settle(&self, counter: &mut impl Counter) {
         let sequence = self.lock();
+        self.settle_at(sampled(counter));
+        self.unlock(sequence);
+    }
+
+    /// Publish the start and its ceiling in the same clock update so
+    /// native count reads cannot see a spin without its bound.
+    fn start_spin(&self, pe: usize, counter: &mut impl Counter) -> u64 {
+        let sequence = self.lock();
         let host = sampled(counter);
-        let offset = self.state.offset.load(Ordering::Relaxed);
+        let count = self
+            .free_at(host)
+            .min(self.state.ceiling.load(Ordering::Relaxed));
+        self.slots[pe].spin.store(count, Ordering::Relaxed);
+        self.settle_at(host);
+        self.unlock(sequence);
+        count
+    }
+
+    /// The unclamped count at a host sample taken under the writer lock.
+    fn free_at(&self, host: u64) -> u64 {
+        host.wrapping_add(self.state.offset.load(Ordering::Relaxed))
+    }
+
+    fn settle_at(&self, host: u64) {
         let ceiling = self.state.ceiling.load(Ordering::Relaxed);
-        let free = host.wrapping_add(offset);
+        let free = self.free_at(host);
         let count = free.min(ceiling);
         if free > count {
             self.stalled.fetch_add(free - count, Ordering::Relaxed);
@@ -588,7 +598,6 @@ impl SharedClock {
             limit.max(count)
         };
         self.state.ceiling.store(ceiling, Ordering::Relaxed);
-        self.unlock(sequence);
     }
 
     /// PE `pe` publishes `count`, the count now or a mark.
@@ -1176,10 +1185,7 @@ impl Clock {
             match &mut attachment.spin {
                 Some(spin) => spin.retired = retired,
                 None => {
-                    let (since, _) = attachment.clock.read(&mut counter);
-                    attachment.clock.slots[attachment.pe]
-                        .spin
-                        .store(since, Ordering::Relaxed);
+                    let since = attachment.clock.start_spin(attachment.pe, &mut counter);
                     attachment.spin = Some(Spin { since, retired });
                 }
             }

@@ -220,6 +220,40 @@ fn buffer_textures_of_unaligned_rows_copy_back_what_passes_write() {
     assert!(device.has_aligned_copy(offset));
 }
 
+#[test]
+fn iosurface_render_targets_keep_a_storage_view_and_publish_compute_writes() {
+    let mut device = device();
+    let backing = buffer(&mut device, 1 << 16);
+    let readable = TextureUsage::SHADER_READ;
+    let render = descriptor(
+        PixelFormat::Bgra8Unorm,
+        8,
+        4,
+        readable | TextureUsage::RENDER_TARGET,
+    );
+    let read = descriptor(PixelFormat::Bgra8Unorm, 8, 4, readable);
+    for stride in [256, 48] {
+        let target = device
+            .new_texture_from_buffer(backing, &render, 0, stride)
+            .unwrap();
+        let sampled = device
+            .new_texture_from_buffer(backing, &read, 0, stride)
+            .unwrap();
+        let mut commands = device.new_command_buffer();
+        for texture in [target, sampled] {
+            commands.surfaces.push(SurfaceNote {
+                texture: Some(texture),
+                surface: 7,
+                seed: 1,
+            });
+        }
+        assert_ne!(device.texture_resource_id(target).unwrap().high_index(), 0);
+        assert!(device.shader_surface_write(&mut commands, target).is_some());
+        assert_eq!(device.texture_resource_id(sampled).unwrap().high_index(), 0);
+        assert!(device.shader_surface_write(&mut commands, sampled).is_none());
+    }
+}
+
 /// The CPU's copies of an aligned copy's texture go to and from its rows,
 /// at their own pitch.
 #[test]

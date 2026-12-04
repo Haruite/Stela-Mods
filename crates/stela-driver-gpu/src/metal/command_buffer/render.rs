@@ -1,8 +1,9 @@
 //! `MTLRenderCommandEncoder`.
 //!
-//! A render encoder is one Vulkan render pass instance, split only by
-//! Metal memory barriers: the instance ends, a barrier orders the stages,
-//! and an instance that loads every attachment resumes. Store actions,
+//! A render encoder uses Vulkan render pass instances. At a barrier
+//! requiring synchronization outside an instance, the instance ends, the
+//! barrier orders the stages and an instance that loads every attachment
+//! resumes. Store actions,
 //! resolves and the first instance's clears are patched into the
 //! `vkCmdBeginRendering` commands when the encoder ends, after deferred
 //! store actions are known.
@@ -14,8 +15,9 @@
 //! with a negative height; winding is defined in window space by both APIs
 //! and maps unchanged.
 use super::{
-    BoundPipeline, BufferRef, CommandBuffer, Encoder, Recorder, RenderPipelineState, Resolver,
-    buffer_slot, counters::CounterSample, fragment_tests,
+    Bindings, BoundPipeline, BufferRef, CommandBuffer, Encoder, Recorder, RenderPipelineState,
+    Resolver,
+    SurfaceWrite, buffer_slot, counters::CounterSample, fragment_tests,
 };
 use crate::metal::{
     abi::{
@@ -34,7 +36,7 @@ use crate::metal::{
     pass::{AttachmentSlot, ExtendedPlanes, FollowedStencil, RenderPassPlan, RenderingAttachment},
     pipeline::{DepthStencilState, MAX_COLOR_ATTACHMENTS},
     resource::raw_rendered,
-    shader::{Interface, MAX_PATCH_CONTROL_POINTS, Stage},
+    shader::{Access as ShaderAccess, Interface, MAX_PATCH_CONTROL_POINTS, Stage, TextureUse},
     vertex::{STRIDE_DYNAMIC, VertexDescriptor},
     vulkan::{
         Access, AttachmentLoadOp, AttachmentStoreOp, CullMode, FrontFace, IndexType,
@@ -229,11 +231,19 @@ impl Amplification {
     }
 }
 
+struct RenderSurfaceBinding {
+    stage: Stage,
+    index: u32,
+    write: SurfaceWrite,
+    declared_write: bool,
+}
+
 pub(super) struct RenderState {
     pass: RenderPassPlan<ImageView>,
     /// Indices of this pass's `BeginRendering` commands in the segment.
     begins: Vec<usize>,
     pub(super) pipeline: Option<RenderPipelineState>,
+    surface_textures: Vec<RenderSurfaceBinding>,
     /// The Vulkan pipeline last bound: the state's, or a variant of it.
     bound: Option<Pipeline>,
     /// `setObjectThreadgroupMemoryLength:atIndex:` lengths, by index.
@@ -253,6 +263,9 @@ pub(super) struct RenderState {
     pub(super) timestamp_resets: Vec<(QueryPool, u32)>,
     /// What last accessed each color attachment in the pass instance.
     attachment_paths: [AttachmentPath; MAX_COLOR_ATTACHMENTS],
+    /// Directly bound textures written by draws since the last barrier
+    /// between fragment stages. A sampler may still see their old values.
+    fragment_texture_writes: Vec<ResourceId>,
     /// The encoder's tile pipeline and threadgroup memory, and the pass's
     /// tile memory.
     pub(super) tile: super::tile::TileState,
@@ -271,6 +284,42 @@ pub(super) struct RenderState {
 impl RenderState {
     pub(super) fn pass(&self) -> &RenderPassPlan<ImageView> {
         &self.pass
+    }
+
+    fn note_surface_writes(&self, pending: &mut Vec<SurfaceWrite>, generated: bool) {
+        for binding in &self.surface_textures {
+            // An indirect command can select its pipeline on the GPU.
+            let writes = if generated {
+                binding.declared_write
+            } else {
+                self.pipeline.as_ref().is_some_and(|pipeline| {
+                    pipeline.interfaces.iter().any(|interface| {
+                        interface.stage == binding.stage
+                            && interface.textures.iter().any(|usage| {
+                                usage.index == binding.index && usage.access.writes()
+                            })
+                    })
+                })
+            };
+            if writes && !pending.iter().any(|write| write.root == binding.write.root) {
+                pending.push(binding.write.clone());
+            }
+        }
+    }
+
+    fn note_fragment_texture_writes(&mut self, bindings: &Bindings) {
+        let Some(pipeline) = self.pipeline.as_ref() else {
+            return;
+        };
+        for usage in fragment_textures(pipeline)
+            .iter()
+            .filter(|usage| usage.access.writes())
+        {
+            let texture = bindings.texture_id(Stage::Fragment, usage.index);
+            if texture != ResourceId::NULL && !self.fragment_texture_writes.contains(&texture) {
+                self.fragment_texture_writes.push(texture);
+            }
+        }
     }
 
     /// The encoder's vertex buffers as a generated command sequence binds
@@ -292,6 +341,17 @@ impl RenderState {
         }
         Ok(buffers)
     }
+}
+
+fn fragment_textures(pipeline: &RenderPipelineState) -> &[TextureUse] {
+    if !pipeline.plan.rasterization_enabled {
+        return &[];
+    }
+    pipeline
+        .interfaces
+        .iter()
+        .find(|interface| interface.stage == Stage::Fragment)
+        .map_or(&[], |interface| interface.textures.as_slice())
 }
 
 /// The Vulkan topology of a Metal primitive type.
@@ -460,6 +520,7 @@ impl CommandBuffer {
             pass,
             begins: alloc::vec![begin],
             pipeline: None,
+            surface_textures: Vec::new(),
             bound: None,
             object_threadgroup_lengths: Vec::new(),
             vertex_buffers: [None; 31],
@@ -480,6 +541,7 @@ impl CommandBuffer {
             samples,
             timestamp_resets: Vec::new(),
             attachment_paths: [AttachmentPath::Blend; MAX_COLOR_ATTACHMENTS],
+            fragment_texture_writes: Vec::new(),
             tile: super::tile::TileState::default(),
             tests: super::fragment_tests::TestState::default(),
             depth_range: [0.0, 1.0],
@@ -602,6 +664,14 @@ impl CommandBuffer {
         self.average_samples(resolver, &state.pass)?;
         self.narrow_plane_decodes(resolver, &state, DrawnArea::bounds(&drawn))?;
         self.extended_planes(resolver, &state.pass, false, Some(&drawn), draws_only)?;
+        for (index, write) in &state.pass.surface_stores {
+            let stored = state.pass.color[*index].as_ref().is_some_and(|color| {
+                !color.memoryless && color.store_op == AttachmentStoreOp::Store
+            });
+            if stored {
+                self.store_surface_rows(write);
+            }
+        }
         self.follow_depth(resolver, &state.pass)?;
         self.resolve_visibility(resolver, state.visibility)
     }
@@ -746,6 +816,9 @@ impl CommandBuffer {
                 for refresh in planes.refreshes.iter().flatten() {
                     self.recorder.push(refresh.refresh());
                 }
+            }
+            if !begins && ordered && let Some((surface, writer)) = planes.surface {
+                self.recorder.note_plane_store(surface, Some(writer));
             }
         }
         Ok(decodes)
@@ -930,7 +1003,10 @@ impl CommandBuffer {
             count,
         });
         self.recorder.access(transfer);
-        fragment_tests::copy_images(&mut self.recorder, &[followed.resolve], true);
+        // The kernel writes only the pass area of the resolve copy.
+        let mut resolve = followed.resolve;
+        resolve.extent = pass.extent;
+        fragment_tests::copy_images(&mut self.recorder, &[resolve], true);
         // Later passes may attach the resolve texture.
         self.recorder.full_barrier();
         // The kernel replaced the pipeline and push constants.
@@ -1138,6 +1214,7 @@ fn drawn_area(commands: &[Command], extent: [u32; 2]) -> (Vec<[u32; 4]>, bool) {
             | Command::SetSampleLocations { .. }
             | Command::BindVertexBuffers { .. }
             | Command::BindIndexBuffer { .. }
+            | Command::CopyImageToBuffer { .. }
             | Command::ResetQueryPool { .. }
             | Command::BeginQuery { .. }
             | Command::EndQuery { .. }
@@ -1660,14 +1737,28 @@ impl CommandBuffer {
         self.set_render_buffer(stage, Some(buffer), 0, index)
     }
 
-    pub fn set_render_texture(
+    pub(crate) fn set_render_texture(
         &mut self,
         stage: Stage,
         texture: ResourceId,
         index: u32,
+        surface: Option<SurfaceWrite>,
+        declared_write: bool,
     ) -> Result<()> {
-        render(&mut self.encoder)?;
-        self.bindings.set_texture(stage, texture, index)
+        let render = render(&mut self.encoder)?;
+        self.bindings.set_texture(stage, texture, index)?;
+        render
+            .surface_textures
+            .retain(|binding| (binding.stage, binding.index) != (stage, index));
+        if let Some(write) = surface {
+            render.surface_textures.push(RenderSurfaceBinding {
+                stage,
+                index,
+                write,
+                declared_write,
+            });
+        }
+        Ok(())
     }
 
     pub fn set_render_sampler(
@@ -1923,21 +2014,39 @@ impl CommandBuffer {
         after: RenderStages,
         before: RenderStages,
     ) -> Result<()> {
-        render(&mut self.encoder)?;
+        let pass = render(&mut self.encoder)?.pass();
         ensure(!scope.is_empty(), "a barrier names a scope")?;
         let (src_stages, dst_stages) = (render_stages(after), render_stages(before));
         ensure(
             !src_stages.is_empty() && !dst_stages.is_empty(),
             "barriers name stages Vulkan has",
         )?;
+        // Splitting adds a Vulkan store and load for every attachment. Those
+        // operations must see each other even for a vertex-only Metal barrier.
+        let attachments = PipelineStages::EMPTY
+            .with(
+                PipelineStages::COLOR_ATTACHMENT_OUTPUT,
+                pass.color.iter().any(Option::is_some),
+            )
+            .with(
+                PipelineStages::EARLY_FRAGMENT_TESTS | PipelineStages::LATE_FRAGMENT_TESTS,
+                pass.depth.is_some() || pass.stencil.is_some(),
+            );
         self.outside_pass(resolver, |recorder| {
             recorder.push(Command::Barrier(Barrier {
-                src_stages,
+                src_stages: src_stages | attachments,
                 src_access: Access::MEMORY_WRITE,
-                dst_stages,
+                dst_stages: dst_stages | attachments,
                 dst_access: Access::MEMORY_READ | Access::MEMORY_WRITE,
             }));
-        })
+        })?;
+        if scope.contains(BarrierScope::TEXTURES)
+            && after.contains(RenderStages::FRAGMENT)
+            && before.contains(RenderStages::FRAGMENT)
+        {
+            render(&mut self.encoder)?.fragment_texture_writes.clear();
+        }
+        Ok(())
     }
 
     /// Forgets the bindings generated commands left undefined: the bound
@@ -1945,6 +2054,7 @@ impl CommandBuffer {
     /// encoder's pipeline, if any, is bound again.
     pub(super) fn after_generated_commands(&mut self) -> Result<()> {
         let render = render(&mut self.encoder)?;
+        render.note_surface_writes(&mut self.surface_writes, true);
         render.bound_vertex_buffers = [None; 31];
         render.index_buffer = None;
         render.topology = None;
@@ -1972,6 +2082,29 @@ impl CommandBuffer {
         resolver: &mut dyn Resolver,
         between: impl FnOnce(&mut Recorder),
     ) -> Result<()> {
+        self.suspend_rendering()?;
+        let copies_rows = self.flush_render_surface_writes();
+        between(&mut self.recorder);
+        if copies_rows {
+            self.recorder.access(RENDER_PASS);
+        }
+        self.resume_rendering(resolver)
+    }
+
+    /// Publishes graphics writes while the Vulkan pass is suspended.
+    /// Returns whether the recorder needs a transfer-to-render dependency.
+    pub(super) fn flush_render_surface_writes(&mut self) -> bool {
+        let writebacks = self
+            .surface_writes
+            .iter()
+            .filter(|write| !write.copies.is_empty())
+            .count();
+        self.planes.counts.render_writebacks += writebacks as u64;
+        self.flush_surface_writes();
+        writebacks != 0
+    }
+
+    pub(super) fn suspend_rendering(&mut self) -> Result<()> {
         let render = render(&mut self.encoder)?;
         end_query(&mut self.recorder, &mut render.visibility);
         self.recorder.pause_statistics();
@@ -1982,7 +2115,11 @@ impl CommandBuffer {
         }
         render.attachment_paths = [AttachmentPath::Blend; MAX_COLOR_ATTACHMENTS];
         self.recorder.push(Command::EndRendering);
-        between(&mut self.recorder);
+        Ok(())
+    }
+
+    pub(super) fn resume_rendering(&mut self, resolver: &mut dyn Resolver) -> Result<()> {
+        let render = render(&mut self.encoder)?;
         let index = self.recorder.commands().len();
         // Patched with the final attachment operations at endEncoding.
         self.recorder.push(Command::BeginRendering(rendering(
@@ -2367,7 +2504,7 @@ impl CommandBuffer {
             .into_iter()
             .for_each(|command| self.recorder.push(command));
         self.prepare_fragment_tests(resolver)?;
-        self.order_attachments(resolver)?;
+        self.order_draw_accesses(resolver)?;
         self.begin_query(resolver)?;
         self.bindings.flush(
             &mut self.recorder,
@@ -2376,17 +2513,31 @@ impl CommandBuffer {
         )
     }
 
-    /// A draw accessing a color attachment by one path follows the pass
-    /// instance's accesses of it by the other: the blend unit's and its
-    /// load operation's, or fragment functions' storage accesses, which
-    /// follow each other through their interlock.
-    fn order_attachments(&mut self, resolver: &mut dyn Resolver) -> Result<()> {
+    /// Orders the draw's access to textures and color attachments.
+    fn order_draw_accesses(&mut self, resolver: &mut dyn Resolver) -> Result<()> {
         let render = render(&mut self.encoder)?;
         let Some(pipeline) = render.pipeline.as_ref() else {
             return Ok(());
         };
         let storage = storage_attachments(pipeline);
         let blended = blended_attachments(pipeline);
+        let pending = &render.fragment_texture_writes;
+        let samples_pending_write = !pending.is_empty()
+            && fragment_textures(pipeline).iter().any(|usage| {
+                usage.access.contains(ShaderAccess::SAMPLE)
+                    && pending.contains(&self.bindings.texture_id(Stage::Fragment, usage.index))
+            });
+        if samples_pending_write {
+            // Sampling a scratch texture (for example, a saved backdrop)
+            // can read texels written by other fragments. The framebuffer-
+            // local dependency for attachment accesses cannot order that.
+            self.render_memory_barrier(
+                resolver,
+                BarrierScope::TEXTURES,
+                RenderStages::FRAGMENT,
+                RenderStages::FRAGMENT,
+            )?;
+        }
         self.place_color_copies(resolver, storage)?;
         self.order_attachment_paths(storage, blended)
     }
@@ -2523,7 +2674,7 @@ impl CommandBuffer {
         )?;
         self.bindings.constants.arguments = upload.address;
         self.prepare_fragment_tests(resolver)?;
-        self.order_attachments(resolver)?;
+        self.order_draw_accesses(resolver)?;
         self.begin_query(resolver)?;
         self.bindings.flush(
             &mut self.recorder,
@@ -2598,7 +2749,7 @@ impl CommandBuffer {
         });
         self.bindings.constants.grid = grid;
         self.prepare_fragment_tests(resolver)?;
-        self.order_attachments(resolver)?;
+        self.order_draw_accesses(resolver)?;
         self.begin_query(resolver)?;
         self.bindings.flush(
             &mut self.recorder,
@@ -2642,7 +2793,8 @@ impl CommandBuffer {
     /// Records `draw` once per amplified view, each with its view's push
     /// constants.
     fn amplified(&mut self, resolver: &mut dyn Resolver, draw: Command) -> Result<()> {
-        let views = render(&mut self.encoder)?.amplification.as_slice();
+        let render = render(&mut self.encoder)?;
+        let views = render.amplification.as_slice();
         let size = match draw {
             Command::Draw {
                 vertex_count: count,
@@ -2673,6 +2825,8 @@ impl CommandBuffer {
             self.bindings.flush(&mut self.recorder, resolver, &[])?;
             self.recorder.push(draw.clone());
         }
+        render.note_fragment_texture_writes(&self.bindings);
+        render.note_surface_writes(&mut self.surface_writes, false);
         Ok(())
     }
 }

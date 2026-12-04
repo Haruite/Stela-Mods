@@ -70,6 +70,7 @@ use super::{
 use crate::metal::{
     compiler::{self, AirCompiler, CompileLock, SharedHold},
     deferred::{self, Done, Job, JobLock, Made, Owner, Sliced, Slicer},
+    device::completed_before_marker,
     shader::Compiler,
     timing::CallPhases,
     vulkan::{
@@ -522,8 +523,9 @@ impl<B: Backend, C: Compiler> Turn<'_, B, C> {
         // processor. A value that shows nothing new still asks the driver,
         // which notices a loss.
         let waited = waited_value(&self.0.waited, &self.0.timeline);
-        // The marker may show more, with no Linux work behind it.
-        let waited = match (waited, self.0.marker_value()) {
+        // The marker can prove more earlier submissions complete without
+        // entering Linux. The marked submission still needs its timeline.
+        let waited = match (waited, self.0.marker_completed_serial()) {
             (Some(waited), Some(marked)) => Some(waited.max(marked)),
             (waited, marked) => waited.or(marked),
         };
@@ -553,11 +555,9 @@ impl<B: Backend, C: Compiler> Turn<'_, B, C> {
     /// Looks at the device when a waiter published past what it last saw,
     /// so the call's answers agree with the completion the guest was told.
     ///
-    /// The published serial is the waiter's reading of the timeline (or a
-    /// turn's, which never passes it), and nothing is held while one is
-    /// published, so the device takes it as the timeline's value instead of
-    /// asking the driver: on a guest PE that query is a host kernel call the
-    /// boot CPU serves while the PE spins.
+    /// Published completion comes from the timeline or from the
+    /// submissions preceding the marker. With no held work it supplies a
+    /// lower bound without querying the driver from a guest processor.
     fn catch_up(&mut self) {
         let shown = self.0.reached.load(Ordering::Acquire);
         let device = self.device();
@@ -663,12 +663,10 @@ impl<B: Backend, C: Compiler> Drop for Turn<'_, B, C> {
 }
 
 impl<B: Backend, C: Compiler> SharedService<B, C> {
-    /// The newest serial the device's completion marker shows, read from
-    /// the host's view of the word the GPU writes after each submission
-    /// ([`crate::metal::device::Device::completion_word`]): no driver call,
-    /// no interrupt, no Linux work, from any processor. Its 32 bits are
-    /// widened against the newest serial submitted.
-    pub(super) fn marker_value(&self) -> Option<u64> {
+    /// A lower bound for main-timeline completion from the device's
+    /// marker ([`crate::metal::device::Device::completion_word`]), readable
+    /// from any processor without a driver call.
+    pub(super) fn marker_completed_serial(&self) -> Option<u64> {
         self.marker_readers.fetch_add(1, Ordering::SeqCst);
         let word = self.marker.load(Ordering::SeqCst);
         // SAFETY: a turn clears the pointer and waits for its readers before
@@ -676,12 +674,7 @@ impl<B: Backend, C: Compiler> SharedService<B, C> {
         let low = (!word.is_null()).then(|| unsafe { (*word).load(Ordering::Acquire) });
         self.marker_readers.fetch_sub(1, Ordering::SeqCst);
         let submitted = self.submitted.load(Ordering::Acquire);
-        let value = (submitted & !0xffff_ffff) | u64::from(low?);
-        Some(if value > submitted {
-            value.checked_sub(1 << 32)?
-        } else {
-            value
-        })
+        completed_before_marker(submitted, low?)
     }
 
     /// Clears the marker for readers and waits for those reading it.
@@ -1481,7 +1474,7 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
     /// while work is outstanding.
     fn publish_marker(&self) {
         if self.awaits_completion()
-            && let Some(value) = self.marker_value()
+            && let Some(value) = self.marker_completed_serial()
         {
             self.publish(value);
         }
@@ -2090,8 +2083,8 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
     }
 
     fn signaled(&self) -> bool {
-        // Whichever processor advances the gate notices what the GPU
-        // finished, as soon as it wrote the marker.
+        // Whichever processor advances the gate can publish completion
+        // through the submissions preceding the marker.
         self.publish_marker();
         self.completed.swap(false, Ordering::Acquire)
     }

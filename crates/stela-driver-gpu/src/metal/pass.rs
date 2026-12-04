@@ -166,6 +166,8 @@ pub struct AttachmentInputs {
 /// it stores, as Apple GPUs store their tile memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExtendedPlanes {
+    /// IOSurface ID and the texture whose pass writes its planes.
+    pub surface: Option<(u32, super::device::TextureId)>,
     pub storage: ResourceId,
     /// `enum stela_metal_texel_encoding`.
     pub encoding: u32,
@@ -286,6 +288,8 @@ pub struct RenderPassPlan<T> {
     /// Custom sample positions in Vulkan's [0, 1) pixel space.
     pub sample_locations: Vec<[f32; 2]>,
     pub inputs: AttachmentInputs,
+    /// IOSurface color attachments that store their plane without conversion.
+    pub(crate) surface_stores: Vec<(usize, SurfaceWrite)>,
     /// The profile's note of the pass
     /// ([`Rendering::note`](crate::metal::vulkan::command::Rendering::note)),
     /// zero for none.
@@ -301,6 +305,17 @@ pub struct TileMemory {
     pub height: u64,
     pub threadgroup_memory_length: u64,
     pub imageblock_sample_length: u64,
+}
+
+/// An ordinary texture writing the rows of an IOSurface, which other
+/// textures of the same surface can sample or load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SurfaceWrite {
+    pub texture: super::device::TextureId,
+    pub root: super::device::TextureId,
+    pub surface: u32,
+    pub generation: u64,
+    pub copies: Vec<super::device::resources::RowCopy>,
 }
 
 /// A pass's tiles: the pixels of each, and the bytes of each tile's
@@ -633,7 +648,24 @@ pub fn render_pass<T: Copy + Eq>(
     }
 
     let (extent, sample_count) = match (pass.extent, pass.sample_count) {
-        (Some(extent), Some(samples)) => (extent, samples),
+        (Some(mut extent), Some(samples)) => {
+            // Core Animation renders into a smaller area of reusable textures.
+            // Vulkan clears, draws and resolves must stay within that area.
+            let requested = [
+                descriptor.render_target_width,
+                descriptor.render_target_height,
+            ];
+            for (size, requested) in extent.iter_mut().zip(requested) {
+                if requested != 0 {
+                    ensure(
+                        requested <= u64::from(*size),
+                        "render target size exceeds the smallest attachment",
+                    )?;
+                    *size = requested as u32;
+                }
+            }
+            (extent, samples)
+        }
         _ => {
             ensure(
                 descriptor.render_target_width > 0 && descriptor.render_target_height > 0,
@@ -697,6 +729,7 @@ pub fn render_pass<T: Copy + Eq>(
         visibility_results: descriptor.visibility_results,
         sample_locations,
         inputs: AttachmentInputs::default(),
+        surface_stores: Vec::new(),
         note: 0,
     })
 }

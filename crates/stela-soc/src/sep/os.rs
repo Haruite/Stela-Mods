@@ -274,6 +274,7 @@ impl SepOs {
             .services
             .as_mut()
             .ok_or(refuse!("SEP application service has no native handler"))?;
+        let now = port.access.now;
         let mut payload = Ool {
             buffers: self.buffers.iter().find(|b| b.service() == frame.service),
             port: &mut *port,
@@ -298,9 +299,13 @@ impl SepOs {
                 Ok(None) => return Ok(()),
                 Err(refusal) => Err(refusal),
             },
-            credentials::ID => {
-                credentials::request(frame, &mut payload, &mut services.credentials, entropy)
-            }
+            credentials::ID => credentials::request_at(
+                frame,
+                &mut payload,
+                &mut services.credentials,
+                entropy,
+                now,
+            ),
             boot_policy::ID => services
                 .xart
                 .policy_store_mut()

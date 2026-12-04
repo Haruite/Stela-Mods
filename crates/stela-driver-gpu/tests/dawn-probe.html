@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>Stela WebGPU 测试</title>
+<h1>Stela WebGPU 测试</h1>
+<label>场景
+  <select id="scenario">
+    <option value="compute">基础计算</option>
+    <option value="workgroup">工作组内存</option>
+    <option value="render">基础渲染</option>
+    <option value="private">片元着色器的私有全局变量</option>
+  </select>
+</label>
+<button id="run">运行</button>
+<pre id="result" aria-live="polite"></pre>
+<script>
+"use strict";
+
+const run = document.querySelector("#run");
+const result = document.querySelector("#result");
+
+function note(message) {
+  result.textContent += "[" + new Date().toLocaleTimeString() + "] " + message + "\n";
+}
+
+async function within(promise, step) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(step + " 等待超过 15 秒")), 15000);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readback(device, encoder, buffer, read) {
+  device.queue.submit([encoder.finish()]);
+  await within(buffer.mapAsync(GPUMapMode.READ), "GPU 回读");
+  try {
+    return read(buffer.getMappedRange());
+  } finally {
+    buffer.unmap();
+  }
+}
+
+async function compute(device, workgroup) {
+  const storage = workgroup ? "var<workgroup> tile: array<u32, 4>;" : "";
+  const body = workgroup
+    ? "tile[i] = i + 100u; workgroupBarrier(); output[i] = tile[(i + 1u) % 4u];"
+    : "output[i] = i + 100u;";
+  const code = storage + "\n"
+    + "@group(0) @binding(0) var<storage, read_write> output: array<u32, 4>;\n"
+    + "@compute @workgroup_size(4)\n"
+    + "fn main(@builtin(local_invocation_index) i: u32) { " + body + " }";
+  const pipeline = await within(device.createComputePipelineAsync({
+    layout: "auto", compute: { module: device.createShaderModule({ code }), entryPoint: "main" }
+  }), "计算管线");
+  const output = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+  const buffer = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const group = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: output } }]
+  });
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginComputePass();
+  pass.setPipeline(pipeline);
+  pass.setBindGroup(0, group);
+  pass.dispatchWorkgroups(1);
+  pass.end();
+  encoder.copyBufferToBuffer(output, 0, buffer, 0, 16);
+  const got = await readback(device, encoder, buffer, data => Array.from(new Uint32Array(data)));
+  const expected = workgroup ? [101, 102, 103, 100] : [100, 101, 102, 103];
+  if (got.some((value, i) => value !== expected[i])) {
+    throw new Error("计算结果 " + got.join(", ") + "，预期 " + expected.join(", "));
+  }
+  return got.join(", ");
+}
+
+async function render(device, privateGlobal) {
+  const storage = privateGlobal ? "var<private> channel: f32;" : "";
+  const body = privateGlobal ? "channel = red; return vec4f(channel, 0.0, 0.0, 1.0);"
+                             : "return vec4f(red, 0.0, 0.0, 1.0);";
+  const code = storage + "\n"
+    + "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {\n"
+    + "  let points = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n"
+    + "  return vec4f(points[i], 0.0, 1.0);\n"
+    + "}\n"
+    + "@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {\n"
+    + "  let red = f32(u32(p.x) & 1u); " + body + "\n"
+    + "}";
+  const module = device.createShaderModule({ code });
+  const pipeline = await within(device.createRenderPipelineAsync({
+    layout: "auto",
+    vertex: { module, entryPoint: "vs" },
+    fragment: { module, entryPoint: "fs", targets: [{ format: "rgba8unorm" }] }
+  }), "渲染管线");
+  const texture = device.createTexture({
+    size: [2, 1], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC
+  });
+  const buffer = device.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [{
+      view: texture.createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 1, 0, 1]
+    }]
+  });
+  pass.setPipeline(pipeline);
+  pass.draw(3);
+  pass.end();
+  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow: 256 }, [2, 1, 1]);
+  const got = await readback(device, encoder, buffer, data => Array.from(new Uint8Array(data, 0, 8)));
+  const expected = [0, 0, 0, 255, 255, 0, 0, 255];
+  if (got.some((value, i) => value !== expected[i])) {
+    throw new Error("像素结果 " + got.join(", ") + "，预期 " + expected.join(", "));
+  }
+  return got.join(", ");
+}
+
+run.addEventListener("click", async () => {
+  run.disabled = true;
+  result.textContent = "";
+  const selector = document.querySelector("#scenario");
+  const scenario = selector.value;
+  note(selector.selectedOptions[0].textContent);
+  let device;
+  try {
+    if (!navigator.gpu) throw new Error("当前页面没有 WebGPU 接口");
+    const adapter = await within(navigator.gpu.requestAdapter(), "选择 GPU");
+    if (!adapter) throw new Error("浏览器没有返回 WebGPU 适配器");
+    if (adapter.info?.isFallbackAdapter) note("浏览器选中了软件适配器");
+    device = await within(adapter.requestDevice(), "打开 GPU");
+    device.lost.then(info => {
+      if (info.reason !== "destroyed") note("GPU 设备丢失 " + info.message);
+    });
+    device.addEventListener("uncapturederror", event => note("GPU 错误 " + event.error.message));
+    const values = (scenario === "render" || scenario === "private")
+      ? await render(device, scenario === "private")
+      : await compute(device, scenario === "workgroup");
+    note("通过 " + values);
+  } catch (error) {
+    note("失败 " + error.message);
+  } finally {
+    device?.destroy();
+    run.disabled = false;
+  }
+});
+</script>
+</html>

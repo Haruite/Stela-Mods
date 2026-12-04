@@ -35,6 +35,10 @@
 //! 0, and the call succeeds; `_verifyPolicy` answers satisfied only for state
 //! 2 (+0x5ac).
 //!
+//! DeviceOwnerAuthenticationWithWatch uses a lone type 15 requirement.
+//! DeviceOwnerAuthenticationWithBiometricsOrWatch uses a one-of-two root over
+//! types 3 and 15. Both remain unsatisfied without the matching credentials.
+//!
 //! **Model.** No biometry and no watch credential exist on this machine
 //! (environment variable 6 is 0, as `InitCredentialEngine` sets it), so
 //! those children stay 1 and only PasscodeValidated satisfies the root. The
@@ -44,10 +48,14 @@ use alloc::vec::Vec;
 
 const MAX_POLICY: usize = 0x80;
 const MAX_PARAMETERS: u32 = 10;
+/// `getStorageTypeForOperation` keeps up to 15 bytes of an operation name.
+const MAX_OPERATION: usize = 15;
 
 const K_OF_N: u32 = 7;
 const PASSCODE: u32 = 1;
 const BIOMETRY: u32 = 3;
+const ALLOW: u32 = 9;
+const DENY: u32 = 10;
 const WATCH: u32 = 15;
 const REQUIRED: u32 = 1;
 const SATISFIED: u32 = 2;
@@ -122,12 +130,72 @@ impl<'a> Request<'a> {
     }
 }
 
+pub(super) struct AclRequest<'a> {
+    pub handle: Handle,
+    constraint: &'a [u8],
+    parameters: &'a [u8],
+}
+
+impl<'a> AclRequest<'a> {
+    /// `DeserializeVerifyAclConstraint` reads the handle, the length-prefixed
+    /// DER constraint, and for command 32 the length-prefixed operation.
+    /// A preflight byte, a u32 maximum credential age and optional parameters
+    /// follow. Only literal allow/deny constraints are supported here.
+    pub fn parse(input: &'a [u8], for_operation: bool) -> Result<Self, i32> {
+        let (handle, mut remaining) = input.split_first_chunk().ok_or(BAD_PARAMETER)?;
+        let constraint = take_blob(&mut remaining)?;
+        if constraint.is_empty() {
+            return Err(BAD_PARAMETER);
+        }
+        if for_operation && take_blob(&mut remaining)?.len() > MAX_OPERATION {
+            return Err(BAD_PARAMETER);
+        }
+        let parameters = remaining.get(5..).ok_or(BAD_PARAMETER)?;
+        Ok(Self {
+            handle: *handle,
+            constraint,
+            parameters,
+        })
+    }
+
+    pub fn boolean_constraint(&self) -> Option<bool> {
+        match (self.constraint, self.parameters) {
+            ([0x01, 0x01, value], [] | [0, 0, 0, 0]) => Some(*value != 0),
+            _ => None,
+        }
+    }
+}
+
+fn take_blob<'a>(remaining: &mut &'a [u8]) -> Result<&'a [u8], i32> {
+    let (length, rest) = remaining.split_first_chunk().ok_or(BAD_PARAMETER)?;
+    let (blob, rest) = rest
+        .split_at_checked(u32::from_le_bytes(*length) as usize)
+        .ok_or(BAD_PARAMETER)?;
+    *remaining = rest;
+    Ok(blob)
+}
+
+/// `VerifyAclConstraint` answers a literal boolean with a type 9 (allow) or
+/// type 10 (deny) leaf. This reply grants no credential to the context.
+pub(super) fn acl_reply(satisfied: bool) -> Vec<u8> {
+    let mut bytes = u32::from(satisfied).to_le_bytes().to_vec();
+    let (kind, state) = if satisfied {
+        (ALLOW, SATISFIED)
+    } else {
+        (DENY, REQUIRED)
+    };
+    node(&mut bytes, kind, state, 0);
+    bytes
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Policy {
     DeviceOwner,
     DeviceAdmin,
     /// `verifyPolicyBiometrics`'s policies.
     Biometrics,
+    Watch,
+    BiometricsOrWatch,
 }
 
 impl Policy {
@@ -141,6 +209,8 @@ impl Policy {
             b"HumanPresence"
             | b"UserIdentificationWithBiometrics"
             | b"DeviceOwnerAuthenticationWithBiometrics" => Some(Self::Biometrics),
+            b"DeviceOwnerAuthenticationWithWatch" => Some(Self::Watch),
+            b"DeviceOwnerAuthenticationWithBiometricsOrWatch" => Some(Self::BiometricsOrWatch),
             _ => None,
         }
     }
@@ -155,39 +225,41 @@ fn biometry_data(version: u8) -> u32 {
     }
 }
 
-/// A biometric policy on a machine with no biometry: never satisfied, and
-/// its requirement is the biometry leaf as allocated, serialized for
-/// `version`.
-pub(super) fn biometrics(version: u8) -> (bool, Vec<u8>) {
-    let data = biometry_data(version);
+/// Evaluates the policy with the credentials this machine can validate and
+/// serializes its requirement for `version`.
+pub(super) fn requirements(policy: Policy, version: u8, passcode: bool) -> (bool, Vec<u8>) {
+    let satisfied = passcode && matches!(policy, Policy::DeviceOwner | Policy::DeviceAdmin);
+    let state = if satisfied { SATISFIED } else { REQUIRED };
     let mut bytes = Vec::new();
-    node(&mut bytes, BIOMETRY, REQUIRED, data);
-    bytes.resize(bytes.len() + data as usize, 0);
-    (false, bytes)
+    match policy {
+        Policy::DeviceOwner | Policy::DeviceAdmin => {
+            one_of(&mut bytes, state, 3);
+            node(&mut bytes, PASSCODE, state, PASSCODE_DATA);
+            bytes.extend_from_slice(&PASSCODE_FLAGS.to_le_bytes());
+            biometry(&mut bytes, version);
+            node(&mut bytes, WATCH, REQUIRED, 0);
+        }
+        Policy::Biometrics => biometry(&mut bytes, version),
+        Policy::Watch => node(&mut bytes, WATCH, REQUIRED, 0),
+        Policy::BiometricsOrWatch => {
+            one_of(&mut bytes, REQUIRED, 2);
+            biometry(&mut bytes, version);
+            node(&mut bytes, WATCH, REQUIRED, 0);
+        }
+    }
+    (satisfied, bytes)
 }
 
-/// Whether `policy` is satisfied with or without a PasscodeValidated
-/// credential (`passcode`), and its requirement serialized for `version`.
-/// The admin flag would also accept PasscodeValidated2, which nothing here
-/// creates, so both policies answer alike.
-pub(super) fn device_owner(_policy: Policy, version: u8, passcode: bool) -> (bool, Vec<u8>) {
-    let passcode_state = if passcode { SATISFIED } else { REQUIRED };
-    let root_state = if passcode_state == SATISFIED {
-        SATISFIED
-    } else {
-        REQUIRED
-    };
-    let biometry_data = biometry_data(version);
-    let mut bytes = Vec::new();
-    node(&mut bytes, K_OF_N, root_state, K_OF_N_DATA);
+fn one_of(bytes: &mut Vec<u8>, state: u32, count: u32) {
+    node(bytes, K_OF_N, state, K_OF_N_DATA);
     bytes.extend_from_slice(&1u32.to_le_bytes());
-    bytes.extend_from_slice(&3u32.to_le_bytes());
-    node(&mut bytes, PASSCODE, passcode_state, PASSCODE_DATA);
-    bytes.extend_from_slice(&PASSCODE_FLAGS.to_le_bytes());
-    node(&mut bytes, BIOMETRY, REQUIRED, biometry_data);
-    bytes.resize(bytes.len() + biometry_data as usize, 0);
-    node(&mut bytes, WATCH, REQUIRED, 0);
-    (root_state == SATISFIED, bytes)
+    bytes.extend_from_slice(&count.to_le_bytes());
+}
+
+fn biometry(bytes: &mut Vec<u8>, version: u8) {
+    let data = biometry_data(version);
+    node(bytes, BIOMETRY, REQUIRED, data);
+    bytes.resize(bytes.len() + data as usize, 0);
 }
 
 fn node(bytes: &mut Vec<u8>, kind: u32, state: u32, data: u32) {

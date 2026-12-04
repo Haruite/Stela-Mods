@@ -28,6 +28,10 @@ pub enum MemoryOwner {
 const FREED_KEPT: usize = 32;
 /// Frees the lost-device report shows, newest first.
 const FREED_SHOWN: usize = 12;
+/// Keep the older whole allocations of at least this size separately:
+/// a burst of small texture frees can otherwise hide a large GPU mapping.
+const LARGE_FREE_BYTES: u64 = 32 << 20;
+const LARGE_FREES_KEPT: usize = 12;
 /// Freed imports kept bound for reuse that the book follows.
 const KEPT_FOLLOWED: usize = 64;
 /// Live allocations a report names inside each freed range.
@@ -45,7 +49,7 @@ pub(crate) struct Entry {
     pub connection: Option<u64>,
     /// The serial submitted last when it was made.
     pub created: u64,
-    /// The serial submitted last when its owner was destroyed.
+    /// The release's serial boundary, including a release from the cache.
     pub released: Option<u64>,
 }
 
@@ -63,6 +67,7 @@ struct Freed {
 pub(crate) struct MemoryBook {
     live: BTreeMap<Memory, Entry>,
     freed: VecDeque<Freed>,
+    older_large_frees: VecDeque<Freed>,
     /// Freed imports the backend keeps bound, by its name for each: their
     /// GPU addresses still map until it unbinds them, which is when a read
     /// of them faults.
@@ -106,8 +111,7 @@ impl MemoryBook {
         }
     }
 
-    /// `memory`'s owner was destroyed while `serial` was the newest
-    /// submitted; the memory goes once that completes.
+    /// Record the release boundary used to decide when to destroy `memory`.
     pub(crate) fn release(&mut self, memory: Memory, serial: u64) {
         if let Some(entry) = self.live.get_mut(&memory) {
             entry.released.get_or_insert(serial);
@@ -153,8 +157,14 @@ impl MemoryBook {
     }
 
     fn push_freed(&mut self, freed: Freed) {
-        if self.freed.len() == FREED_KEPT {
-            self.freed.pop_front();
+        if self.freed.len() == FREED_KEPT
+            && let Some(old) = self.freed.pop_front()
+            && old.entry.bytes >= LARGE_FREE_BYTES
+        {
+            if self.older_large_frees.len() == LARGE_FREES_KEPT {
+                self.older_large_frees.pop_front();
+            }
+            self.older_large_frees.push_back(old);
         }
         self.freed.push_back(freed);
     }
@@ -248,6 +258,21 @@ impl MemoryBook {
             }
             lines.push(line);
         }
+        for freed in self
+            .freed
+            .iter()
+            .rev()
+            .skip(FREED_SHOWN)
+            .chain(self.older_large_frees.iter().rev())
+            .filter(|freed| freed.entry.bytes >= LARGE_FREE_BYTES)
+            .take(LARGE_FREES_KEPT)
+        {
+            lines.push(format!(
+                "lost device memory: earlier large free {} when serial {} completed",
+                describe(&freed.entry),
+                freed.unbound.unwrap_or(freed.freed),
+            ));
+        }
         if lines.is_empty() {
             lines.push(String::from(
                 "lost device memory: no whole allocation was freed",
@@ -320,6 +345,23 @@ mod tests {
         assert!(
             line.contains("live above: 0x3fb4200000-0x3fb4600000 (4194304 bytes) imported heap")
         );
+    }
+
+    #[test]
+    fn a_burst_of_small_frees_does_not_hide_a_large_mapping() {
+        let mut book = MemoryBook::default();
+        book.note(Memory(1), 0x3fc_0000, String::from("large texture"), 10);
+        book.learn_address(Memory(1), 0x3e96600000);
+        book.release(Memory(1), 20);
+        book.free(Memory(1), 21, None);
+        for _ in 0..=FREED_KEPT {
+            book.note(Memory(2), 0x1000, String::from("small texture"), 22);
+            book.free(Memory(2), 23, None);
+        }
+        assert!(book.report(24).iter().any(|line| {
+            line.contains("earlier large free 0x3e96600000-0x3e9a5c0000")
+                && line.contains("released at serial 20 when serial 21 completed")
+        }));
     }
 
     #[test]

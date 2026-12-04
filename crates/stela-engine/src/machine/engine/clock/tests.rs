@@ -821,9 +821,30 @@ fn every_pe_stopped_at_once_under_an_old_spin_costs_at_most_a_lease() {
     assert!(shared.count(|| host) <= last + lease);
 }
 
+#[test]
+fn a_host_pause_before_the_next_scan_cannot_expire_a_young_kernel_spin() {
+    let (shared, mut clocks) = busy_clocks(2, FREQUENCY);
+    clocks[1].mark(|| 1000, 1, None);
+    let start = 1001;
+    clocks[0].spin(|| start, 0, None, false);
+
+    // Nothing runs another clock scan between the first spin pass and
+    // the first count read after the pause.
+    let resumed = start + FREQUENCY * 260 / 1000;
+    let hold = start + FREQUENCY * SPIN_MILLIS / 1000;
+    assert_eq!(shared.count(|| resumed), hold);
+    assert_eq!(clocks[0].read(|| resumed), hold);
+    assert!(hold - start < TICKET_TIMEOUT);
+
+    clocks[0].idle(|| resumed, 0, None);
+    clocks[1].mark(|| resumed, 2, None);
+    assert_eq!(shared.count(|| resumed), hold);
+    assert_eq!(shared.count(|| resumed + 1), hold + 1);
+}
+
 /// On a healthy host the count is the host's at every read: short spins
-/// write nothing, and an old spin with every PE marking well within a
-/// lease holds nothing either.
+/// arm their ceiling and clear it without holding time, and an old spin
+/// with every PE marking well within a lease holds nothing either.
 #[test]
 fn a_healthy_run_s_count_is_the_host_s_with_spins_short_and_long() {
     let (shared, mut clocks) = busy_clocks(3, FREQUENCY);
@@ -850,7 +871,13 @@ fn a_healthy_run_s_count_is_the_host_s_with_spins_short_and_long() {
         assert_eq!(clocks[1].read(|| host), host, "at {host}");
         host += 1;
     }
-    assert_eq!(shared.state.sequence.load(Ordering::Relaxed), sequence);
+    let writes = (shared.state.sequence.load(Ordering::Relaxed) - sequence) / 2;
+    let spins = (end - 1000) / 120;
+    assert!(
+        (spins..=2 * spins).contains(&writes),
+        "{writes} clock updates"
+    );
+    assert_eq!(shared.take_stalled(), 0);
     // A 60 ms spin behind a holder that runs, PE 2 marking only every
     // 1.5 ms: past the spin age the count runs on its lease, never held.
     let gap = FREQUENCY * 3 / 2000;

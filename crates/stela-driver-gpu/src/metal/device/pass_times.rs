@@ -342,9 +342,7 @@ pub struct CommandBufferCounts {
     pub out_of_marks: bool,
 }
 
-/// What committed passes converted of IOSurface two-plane extended-range
-/// textures: the encodes into the planes, how each wrote them, and the
-/// decodes from them.
+/// What committed passes copied or converted for IOSurface textures.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PlaneCounts {
     /// Encodes whose kernel wrote the planes in guest RAM, and their texels.
@@ -367,6 +365,12 @@ pub struct PlaneCounts {
     /// bus: one only sampled, such as another process's over a surface it
     /// does not render.
     pub in_place: u64,
+    /// Copies refreshed after another view wrote their IOSurface in the
+    /// same command buffer.
+    pub alias_refreshes: u64,
+    /// Textures graphics shaders wrote through copies that had to be
+    /// written back before the render encoder could continue.
+    pub render_writebacks: u64,
 }
 
 impl PlaneCounts {
@@ -380,6 +384,8 @@ impl PlaneCounts {
         self.decoded += other.decoded;
         self.decoded_texels += other.decoded_texels;
         self.in_place += other.in_place;
+        self.alias_refreshes += other.alias_refreshes;
+        self.render_writebacks += other.render_writebacks;
     }
 }
 
@@ -506,7 +512,7 @@ impl fmt::Display for PassTimes {
             formatter,
             "GPU PASSES command_buffers={} spans={} busy_us={} out_of_marks={} per_cb=submits:{} \
              segments:{} passes:{} copies:{} copied_ktexels:{}/{} planes=direct:{}/{} \
-             copied:{}/{} stamped:{}/{} decoded:{}/{} in_place:{} top",
+             copied:{}/{} stamped:{}/{} decoded:{}/{} in_place:{}",
             self.command_buffers,
             self.spans,
             self.busy_ns / 1000,
@@ -527,6 +533,13 @@ impl fmt::Display for PassTimes {
             self.planes.decoded_texels / 1000,
             self.planes.in_place,
         )?;
+        if self.planes.alias_refreshes != 0 {
+            write!(formatter, " alias_refreshes:{}", self.planes.alias_refreshes)?;
+        }
+        if self.planes.render_writebacks != 0 {
+            write!(formatter, " render_writebacks:{}", self.planes.render_writebacks)?;
+        }
+        formatter.write_str(" top")?;
         for (key, entry) in self.top().into_iter().take(SHOWN) {
             write!(
                 formatter,
@@ -611,6 +624,8 @@ mod tests {
             decoded: 1,
             decoded_texels: 2_000,
             in_place: 4,
+            alias_refreshes: 2,
+            render_writebacks: 1,
         });
         let top = times.top();
         assert_eq!(top[0].0, "render:a+b@2560x1440/Bgra8Unorm/linear-sys");
@@ -632,7 +647,8 @@ mod tests {
             "GPU PASSES command_buffers=1 spans=4 busy_us=8000 out_of_marks=0 \
              per_cb=submits:1.0/1 segments:1.0/1 passes:2.0/2 copies:1.0/1 \
              copied_ktexels:3686/3686 planes=direct:2/5 copied:1/3686 stamped:1/920 \
-             decoded:1/2 in_place:4 top render:a+b@2560x1440/Bgra8Unorm/linear-sys:2/4000/3000/6/0/0/0 \
+             decoded:1/2 in_place:4 alias_refreshes:2 render_writebacks:1 \
+             top render:a+b@2560x1440/Bgra8Unorm/linear-sys:2/4000/3000/6/0/0/0 \
              store_texels:-:1/2500/2500/0/0/3686/0 compute:blur:1/1500/1500/0/2/0/8"
         );
         assert_eq!(times.take().spans, 4);

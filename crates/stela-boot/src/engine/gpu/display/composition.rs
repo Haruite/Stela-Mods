@@ -1,7 +1,7 @@
 //! The display's frames composed by its GPU.
 //!
 //! Where the display's GPU serves Metal, the boot CPU shares the display's
-//! three scanout buffers with that service once, and each composed swap
+//! three scanout buffers with each live GPU device, and each composed swap
 //! the DCP model offers ([`Scanout::try_present_gpu`]) is committed as a
 //! composition of its damaged rows into the hidden buffer, from its
 //! layers' guest pages. The hidden buffer's flip waits for the
@@ -12,7 +12,10 @@
 //! [`SETTLE_MS`] at most.
 //!
 //! [`Scanout::try_present_gpu`]: stela_soc::machine::Scanout::try_present_gpu
-use super::{super::gate, Node};
+use super::{
+    Node,
+    super::{client, gate},
+};
 use crate::{engine::host, output};
 use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
@@ -39,6 +42,8 @@ pub(super) struct Composition {
     pending: Option<(u64, u64)>,
     /// Why the GPU composes none of the display's frames.
     refused: Option<&'static str>,
+    /// A device that must reopen before its scanout imports can be tried.
+    lost_generation: Option<u64>,
     /// The first refusal's details were reported, and a composition that
     /// outlasted [`SETTLE_MS`].
     reported: bool,
@@ -227,7 +232,11 @@ impl Composition {
             return Ok(());
         }
         let service = gate::service_of(name).ok_or("no Metal service runs on the display's GPU")?;
-        let buffers = match display.share_buffers() {
+        let generation = service.display_generation();
+        if self.lost_generation == Some(generation) {
+            return Err("waiting for the display's GPU device to reopen");
+        }
+        let buffers = match display.share_buffers(client::close_descriptor) {
             None => return Err("the display's buffers are shared from the boot CPU first"),
             Some(Err(error)) => {
                 self.report(name, "shares no scanout buffer", error);
@@ -235,12 +244,16 @@ impl Composition {
             }
             Some(Ok(buffers)) => buffers,
         };
-        let descriptors: Vec<_> = buffers
-            .iter()
-            .map(|buffer| (buffer.fd, buffer.bytes as u64))
-            .collect();
-        match service.share_scanouts(&descriptors) {
-            Ok(target) => {
+        let mut descriptors = buffers.map(|buffer| (Some(buffer.fd), buffer.bytes as u64));
+        let shared = service.share_scanouts(&mut descriptors);
+        for (fd, _) in descriptors {
+            if let Some(fd) = fd {
+                client::close_descriptor(fd);
+            }
+        }
+        match shared {
+            Some(Ok(target)) => {
+                self.lost_generation = None;
                 self.shared = Some(Shared {
                     service,
                     target,
@@ -251,8 +264,12 @@ impl Composition {
                 ));
                 Ok(())
             }
-            Err(error) => {
-                // The descriptors stay open: the driver may have taken some.
+            None => Err("the GPU service was busy past its wait bound"),
+            Some(Err(Error::DeviceLost)) => {
+                self.lost_generation = Some(generation);
+                Err("waiting for the display's GPU device to reopen")
+            }
+            Some(Err(error)) => {
                 self.report(name, "imports no scanout buffer", error);
                 Err(self.refuse("the display's GPU imports no scanout buffer"))
             }

@@ -1890,6 +1890,7 @@ fn a_cursor_only_swap_presents_only_the_rows_its_rectangles_cover() {
             input[swap::ENABLED..swap::ENABLED + 4].copy_from_slice(&2u32.to_le_bytes());
         }
         returned(methods.call(*b"A407", &input, 0xc));
+        id
     };
     cursor_at(&mut methods, 1, true);
     methods.present(0, |_, _| true).unwrap();
@@ -1902,6 +1903,73 @@ fn a_cursor_only_swap_presents_only_the_rows_its_rectangles_cover() {
     cursor_at(&mut methods, 4, false);
     methods.present(2 * period, |_, _| true).unwrap();
     assert_eq!(*presented.borrow(), [None, Some(1..7), Some(4..7)]);
+
+}
+
+#[test]
+fn a_ready_cursor_can_move_over_the_displayed_frame_without_completing_a_swap() {
+    let mode = Mode {
+        width: 4,
+        height: 8,
+        format: PixelFormat::Bgra8888,
+    };
+    // A pending swap that writes the displayed surface cannot be previewed.
+    for desktop in [0x2000, 0x1000] {
+        let screen = TestScreen(Rc::default(), Some(mode));
+        let frames = screen.0.clone();
+        let mut methods = Methods::new(Box::new(screen), interface());
+        let period = methods.refresh_ticks;
+        let read = |address: u64, bytes: &mut [u8]| {
+            assert!(!(0x2000..0x3000).contains(&address), "fenced desktop was read");
+            let color = if address >= 0x8000 { 0xff } else { 0x20 };
+            for pixel in bytes.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[color, color, color, 0xff]);
+            }
+            true
+        };
+        let first = start_swap(&mut methods);
+        let mut initial = submission(first, &[(0, 4, 8, 0x1000), (1, 2, 2, 0x8000)]);
+        place(&mut initial, 1, rect(0, 0, 2, 2), rect(1, 1, 2, 2));
+        returned(methods.call(*b"A407", &initial, 0xc));
+        methods.present(0, read).unwrap();
+        complete(&mut methods, first, true);
+
+        let blocker = start_swap(&mut methods);
+        let input = fenced_submission(blocker, &[(0, 4, 8, desktop)], 1, [5, 0, 0, 0]);
+        returned(methods.call(*b"A407", &input, 0xc));
+        let cursor = start_swap(&mut methods);
+        let mut movement = submission(cursor, &[(1, 2, 2, 0x8000)]);
+        movement[swap::ENABLED..swap::ENABLED + 4].copy_from_slice(&2u32.to_le_bytes());
+        place(&mut movement, 1, rect(0, 0, 2, 2), rect(1, 2, 2, 2));
+        returned(methods.call(*b"A407", &movement, 0xc));
+
+        methods.refresh(period);
+        assert_eq!(methods.frame_ready(period), desktop == 0x2000);
+        methods.present(period, read).unwrap();
+        assert_eq!(methods.frames.len(), 2, "both swaps are still pending");
+        assert!(methods.take_callback().is_none(), "no early completion");
+        {
+            let frames = frames.borrow();
+            if desktop == 0x2000 {
+                assert_eq!(frames.len(), 2);
+                assert_eq!(frames[1][(4 + 1) * 4], 0x20, "old cursor row restored");
+                assert_eq!(frames[1][(3 * 4 + 1) * 4], 0xff, "new cursor row shown");
+            } else {
+                assert_eq!(frames.len(), 1, "desktop reuses a displayed buffer");
+            }
+        }
+
+        methods.observe(2 * period);
+        methods.fence_notified(blocker, 5);
+        methods
+            .present(2 * period, |_, bytes| {
+                bytes.fill(0xff);
+                true
+            })
+            .unwrap();
+        complete(&mut methods, blocker, true);
+        complete(&mut methods, cursor, true);
+    }
 }
 
 #[test]

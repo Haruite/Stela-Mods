@@ -1163,9 +1163,9 @@ fn render_barriers_split_the_pass_and_keep_its_contents() {
     commands
         .render_memory_barrier(
             &mut resolver,
-            BarrierScope::TEXTURES,
-            RenderStages::FRAGMENT,
-            RenderStages::FRAGMENT,
+            BarrierScope::BUFFERS,
+            RenderStages::VERTEX,
+            RenderStages::VERTEX,
         )
         .unwrap();
     commands.end_encoding(&mut resolver).unwrap();
@@ -1187,10 +1187,255 @@ fn render_barriers_split_the_pass_and_keep_its_contents() {
             (AttachmentLoadOp::Load, AttachmentStoreOp::DontCare)
         ]
     );
+    let stream = &recording.segments[0].commands;
+    assert_eq!(count(stream, |command| *command == Command::EndRendering), 2);
+    let suspended = stream
+        .iter()
+        .position(|command| *command == Command::EndRendering)
+        .unwrap();
+    let mut resumed = stream[suspended + 1..].iter();
+    let stage = PipelineStages::COLOR_ATTACHMENT_OUTPUT;
+    assert!(matches!(
+        resumed.next(),
+        Some(Command::Barrier(barrier))
+            if barrier.src_stages.contains(stage) && barrier.dst_stages.contains(stage)
+    ));
+    assert!(matches!(resumed.next(), Some(Command::BeginRendering(_))));
+}
+
+#[test]
+fn a_sampler_waits_for_a_previous_fragment_texture_write() {
+    use crate::metal::shader::TextureUse;
+
+    let mut writer = render_state(1);
+    let mut sampler = render_state(1);
+    sampler.id = 1;
+    sampler.pipeline = Some(Pipeline(43));
+    let texture_use = |index, access| TextureUse {
+        index,
+        access,
+        texture_type: TextureType::D2,
+        numeric: NumericClass::Float,
+    };
+    writer.interfaces[1]
+        .textures
+        .push(texture_use(3, ShaderAccess::WRITE));
+    sampler.interfaces[1]
+        .textures
+        .push(texture_use(4, ShaderAccess::SAMPLE));
+
+    let color = texture(PixelFormat::Rgba8Unorm);
+    let scratch = ResourceId::texture(10, 20, 1);
+    let other = ResourceId::texture(11, 21, 1);
+    for explicit_barrier in [false, true] {
+        let mut resolver = MockResolver::default();
+        let mut commands = CommandBuffer::new(FEATURES);
+        commands
+            .begin_render(
+                &mut resolver,
+                pass(&color, StoreAction::Store, false),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        commands
+            .set_render_buffer(Stage::Vertex, Some(buffer(2, 64)), 0, 2)
+            .unwrap();
+        let draw = |commands: &mut CommandBuffer, resolver: &mut MockResolver| {
+            commands
+                .draw_primitives(resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+                .unwrap();
+        };
+
+        commands.set_render_pipeline_state(&writer).unwrap();
+        commands
+            .set_render_texture(Stage::Fragment, scratch, 3, None, false)
+            .unwrap();
+        draw(&mut commands, &mut resolver);
+        commands.set_render_pipeline_state(&sampler).unwrap();
+        commands
+            .set_render_texture(Stage::Fragment, other, 4, None, false)
+            .unwrap();
+        draw(&mut commands, &mut resolver);
+        // The unrelated sample does not split the pass. A sample of the
+        // written texture can use a different binding index than its writer.
+        commands
+            .set_render_texture(Stage::Fragment, scratch, 4, None, false)
+            .unwrap();
+        if explicit_barrier {
+            commands
+                .render_memory_barrier(
+                    &mut resolver,
+                    BarrierScope::TEXTURES,
+                    RenderStages::FRAGMENT,
+                    RenderStages::FRAGMENT,
+                )
+                .unwrap();
+        }
+        draw(&mut commands, &mut resolver);
+        draw(&mut commands, &mut resolver);
+        commands.end_encoding(&mut resolver).unwrap();
+
+        let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+        let order: Vec<_> = recording.segments[0]
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::BeginRendering(pass) => {
+                    let color = pass.color[0].unwrap();
+                    assert_eq!(color.store_op, AttachmentStoreOp::Store);
+                    Some(match color.load_op {
+                        AttachmentLoadOp::Clear => "clear",
+                        AttachmentLoadOp::Load => "load",
+                        AttachmentLoadOp::DontCare => "discard",
+                    })
+                }
+                Command::EndRendering => Some("end"),
+                Command::Draw { .. } => Some("draw"),
+                Command::Barrier(barrier)
+                    if barrier.src_stages.contains(PipelineStages::FRAGMENT_SHADER)
+                        && barrier.src_access.contains(Access::MEMORY_WRITE)
+                        && barrier.dst_stages.contains(PipelineStages::FRAGMENT_SHADER)
+                        && barrier.dst_access.contains(Access::MEMORY_READ) =>
+                {
+                    Some("barrier")
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            ["clear", "draw", "draw", "end", "barrier", "load", "draw", "draw", "end"]
+        );
+    }
+}
+
+#[test]
+fn fragment_surface_writes_are_visible_after_a_render_barrier() {
+    use crate::metal::{
+        device::resources::RowCopy,
+        shader::TextureUse,
+        vulkan::{ImageAspects, command::Subresource},
+    };
+
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    let color = texture(PixelFormat::Rgba8Unorm);
+    commands
+        .begin_render(
+            &mut resolver,
+            pass(&color, StoreAction::Store, false),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+    let root = TextureId(21);
+    let rows = RowCopy {
+        buffer: Buffer(22),
+        image: Image(23),
+        region: BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 68,
+            buffer_image_height: 0,
+            subresource: Subresource {
+                aspects: ImageAspects::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            offset: [0; 3],
+            extent: [64, 32, 1],
+        },
+    };
+    let alias = RowCopy {
+        image: Image(24),
+        ..rows
+    };
+    commands
+        .set_render_texture(
+            Stage::Fragment,
+            ResourceId(9),
+            3,
+            Some(SurfaceWrite {
+                texture: root,
+                root,
+                surface: 25,
+                generation: 1,
+                copies: alloc::vec![rows],
+            }),
+            false,
+        )
+        .unwrap();
+    commands
+        .set_render_buffer(Stage::Vertex, Some(buffer(2, 64)), 0, 2)
+        .unwrap();
+
+    let mut pipeline = render_state(1);
+    pipeline.interfaces[1].textures.push(TextureUse {
+        index: 3,
+        access: ShaderAccess::READ,
+        texture_type: TextureType::D2,
+        numeric: NumericClass::Float,
+    });
+    for access in [ShaderAccess::READ, ShaderAccess::WRITE] {
+        pipeline.interfaces[1].textures[0].access = access;
+        commands.set_render_pipeline_state(&pipeline).unwrap();
+        commands
+            .draw_primitives(&mut resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+            .unwrap();
+        commands
+            .render_memory_barrier(
+                &mut resolver,
+                BarrierScope::TEXTURES,
+                RenderStages::FRAGMENT,
+                RenderStages::FRAGMENT,
+            )
+            .unwrap();
+    }
+    pipeline.interfaces[1].textures[0].access = ShaderAccess::READ;
+    commands.set_render_pipeline_state(&pipeline).unwrap();
+    commands
+        .set_render_texture(Stage::Fragment, ResourceId(10), 3, None, false)
+        .unwrap();
+    commands
+        .draw_primitives(&mut resolver, PrimitiveType::Triangle, 0, 3, 1, 0)
+        .unwrap();
+    commands.end_encoding(&mut resolver).unwrap();
+    commands.refresh_plane_aliases(|surface, writer, _, _, _| {
+        assert_eq!((surface, writer), (25, Some(root)));
+        alloc::vec![alias.refresh()]
+    });
+    assert_eq!(commands.planes.counts.render_writebacks, 1);
+
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+    let relevant: Vec<_> = recording.segments[0]
+        .commands
+        .iter()
+        .filter_map(|op| match op {
+            Command::BeginRendering(_) => Some("begin"),
+            Command::EndRendering => Some("end"),
+            Command::Draw { .. } => Some("draw"),
+            op if *op == rows.write_back() => Some("write back"),
+            op if *op == alias.refresh() => Some("refresh alias"),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        count(&recording.segments[0].commands, |command| *command
-            == Command::EndRendering),
-        2
+        relevant,
+        [
+            "begin",
+            "draw",
+            "end",
+            "begin",
+            "draw",
+            "end",
+            "write back",
+            "refresh alias",
+            "begin",
+            "draw",
+            "end",
+        ]
     );
 }
 
@@ -1336,6 +1581,121 @@ fn tile_dispatches_run_a_threadgroup_per_tile() {
     assert_eq!(word(arguments, tile), 32 | 32 << 16);
     assert_eq!(word(arguments, tile + 4), 32);
     assert_ne!(double(arguments, tile + 8), 0);
+}
+
+#[test]
+fn tile_dispatch_publishes_surface_writes_before_resuming_rendering() {
+    use crate::metal::{
+        device::resources::RowCopy,
+        shader::TextureUse,
+        vulkan::{ImageAspects, command::Subresource},
+    };
+
+    let mut resolver = MockResolver::default();
+    let mut commands = CommandBuffer::new(FEATURES);
+    let color = texture(PixelFormat::Rgba8Unorm);
+    commands
+        .begin_render(
+            &mut resolver,
+            pass(&color, StoreAction::Store, false),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+    let root = TextureId(11);
+    let rows = RowCopy {
+        buffer: Buffer(12),
+        image: Image(13),
+        region: BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 68,
+            buffer_image_height: 0,
+            subresource: Subresource {
+                aspects: ImageAspects::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            offset: [0; 3],
+            extent: [64, 32, 1],
+        },
+    };
+    let alias = RowCopy {
+        image: Image(14),
+        ..rows
+    };
+    commands
+        .set_tile_texture(
+            ResourceId(9),
+            0,
+            Some(SurfaceWrite {
+                texture: root,
+                root,
+                surface: 23,
+                generation: 1,
+                copies: alloc::vec![rows],
+            }),
+        )
+        .unwrap();
+
+    let mut state = kernel_state(false);
+    state.interface.buffers.clear();
+    state.interface.textures.push(TextureUse {
+        index: 0,
+        access: ShaderAccess::READ,
+        texture_type: TextureType::D2,
+        numeric: NumericClass::Float,
+    });
+    let mut formats = [None; MAX_COLOR_ATTACHMENTS];
+    formats[0] = Some(PixelFormat::Rgba8Unorm);
+    let target = crate::metal::pipeline::tile_target(&capabilities(), &formats, 1, false).unwrap();
+    let threads = Size {
+        width: 16,
+        height: 8,
+        depth: 1,
+    };
+    for access in [ShaderAccess::READ, ShaderAccess::WRITE] {
+        state.interface.textures[0].access = access;
+        commands.set_tile_pipeline_state(&state, target).unwrap();
+        commands
+            .dispatch_threads_per_tile(&mut resolver, threads)
+            .unwrap();
+    }
+    commands.end_encoding(&mut resolver).unwrap();
+
+    commands.refresh_plane_aliases(|surface, writer, _, _, _| {
+        assert_eq!((surface, writer), (23, Some(root)));
+        alloc::vec![alias.refresh()]
+    });
+    let recording = commit(commands, &mut resolver, (Semaphore(1), 1));
+    let ops = &recording.segments[0].commands;
+    let relevant: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Command::BeginRendering(_) => Some("begin"),
+            Command::EndRendering => Some("end"),
+            Command::Dispatch(_) => Some("dispatch"),
+            op if *op == rows.write_back() => Some("write back"),
+            op if *op == alias.refresh() => Some("refresh alias"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        relevant,
+        [
+            "begin",
+            "end",
+            "dispatch",
+            "begin",
+            "end",
+            "dispatch",
+            "write back",
+            "refresh alias",
+            "begin",
+            "end",
+        ]
+    );
 }
 
 #[test]
@@ -1906,6 +2266,96 @@ fn serial_dispatches_order_writes_and_concurrent_ones_do_not() {
 }
 
 #[test]
+fn compute_publishes_surface_writes_at_dispatch_and_encoder_boundaries() {
+    use crate::metal::shader::TextureUse;
+
+    let mut writer = kernel_state(true);
+    writer.interface.textures.push(TextureUse {
+        index: 0,
+        access: ShaderAccess::WRITE,
+        texture_type: TextureType::D2,
+        numeric: NumericClass::Float,
+    });
+    let mut reader = writer.clone();
+    reader.interface.buffers[0].access = ShaderAccess::READ;
+    reader.interface.textures[0].access = ShaderAccess::READ;
+
+    fn bind_surfaces(commands: &mut CommandBuffer, backing: BufferRef) {
+        commands.set_compute_buffer(Some(backing), 0, 0).unwrap();
+        commands
+            .set_compute_texture(
+                ResourceId(9),
+                0,
+                Some(SurfaceWrite {
+                    texture: TextureId(11),
+                    root: TextureId(11),
+                    surface: 23,
+                    generation: 1,
+                    copies: Vec::new(),
+                }),
+            )
+            .unwrap();
+    }
+
+    for dispatch_type in [DispatchType::Serial, DispatchType::Concurrent] {
+        let mut resolver = MockResolver::default();
+        let mut commands = CommandBuffer::new(FEATURES);
+        let backing = buffer(6, 4096);
+        commands.note_surface_buffer(backing.buffer, 24, 1);
+        commands.begin_compute(dispatch_type).unwrap();
+        commands.set_compute_pipeline_state(&writer).unwrap();
+        bind_surfaces(&mut commands, backing);
+
+        let threads = Size {
+            width: 32,
+            height: 1,
+            depth: 1,
+        };
+        commands
+            .dispatch_threadgroups(&mut resolver, [1, 1, 1], threads)
+            .unwrap();
+        if dispatch_type == DispatchType::Concurrent {
+            commands
+                .compute_memory_barrier(BarrierScope::BUFFERS | BarrierScope::TEXTURES)
+                .unwrap();
+        }
+        // Both resources are still bound when the next dispatch writes them.
+        commands
+            .dispatch_threadgroups(&mut resolver, [2, 1, 1], threads)
+            .unwrap();
+        commands.end_encoding(&mut resolver).unwrap();
+
+        commands.begin_compute(dispatch_type).unwrap();
+        commands.set_compute_pipeline_state(&reader).unwrap();
+        bind_surfaces(&mut commands, backing);
+        commands
+            .dispatch_threadgroups(&mut resolver, [3, 1, 1], threads)
+            .unwrap();
+        commands.end_encoding(&mut resolver).unwrap();
+
+        let ops = &commands.recorder.segments[0].commands;
+        let dispatches = [1, 2, 3].map(|n| {
+            ops.iter()
+                .position(|op| *op == Command::Dispatch([n, 1, 1]))
+                .unwrap()
+        });
+        let stores = &commands.recorder.plane_stores;
+        assert_eq!(stores.len(), 4, "the read-only dispatch publishes nothing");
+        for (boundary, group) in stores.chunks_exact(2).enumerate() {
+            assert!(group.iter().all(|store| {
+                store.segment == 0
+                    && store.after > dispatches[boundary]
+                    && store.after <= dispatches[boundary + 1]
+            }));
+            assert!(group.iter().any(|store| {
+                store.surface == 23 && store.writer == Some(TextureId(11))
+            }));
+            assert!(group.iter().any(|store| store.surface == 24 && store.writer.is_none()));
+        }
+    }
+}
+
+#[test]
 fn encoders_after_writes_wait_for_them() {
     let mut resolver = MockResolver::default();
     let mut commands = CommandBuffer::new(FEATURES);
@@ -2251,7 +2701,11 @@ fn bindings_validate_slots_and_offsets() {
         .set_compute_buffer(Some(buffer(1, 16)), 0, 3)
         .unwrap();
     commands.set_compute_buffer_offset(4, 3).unwrap();
-    assert!(commands.set_compute_texture(ResourceId::NULL, 128).is_err());
+    assert!(
+        commands
+            .set_compute_texture(ResourceId::NULL, 128, None)
+            .is_err()
+    );
     assert!(
         commands
             .set_compute_bytes(&mut resolver, &[0; 4097], 0)
@@ -4745,7 +5199,7 @@ fn fragment_testing_draws_run_on_copies_of_the_depth_and_stencil() {
 /// A stencil resolve following a min depth resolve: Vulkan resolves the
 /// depth alone and stores both aspects' samples, which the average samples
 /// kernel reads through copies where the pass ends, writing a copy of the
-/// resolve texture's stencil that then fills it.
+/// resolve texture's stencil that then fills its render area.
 #[test]
 fn stencil_resolves_following_min_depth_run_on_copies_of_the_samples() {
     use crate::metal::{
@@ -4790,8 +5244,8 @@ fn stencil_resolves_following_min_depth_run_on_copies_of_the_samples() {
             crate::metal::abi::MultisampleStencilResolveFilter::DepthResolvedSample,
         visibility_results: false,
         render_target_array_length: 0,
-        render_target_width: 0,
-        render_target_height: 0,
+        render_target_width: 48,
+        render_target_height: 24,
         default_raster_sample_count: 0,
         tile_memory: Default::default(),
         sample_positions: Vec::new(),
@@ -4846,7 +5300,12 @@ fn stencil_resolves_following_min_depth_run_on_copies_of_the_samples() {
     let order: Vec<(Image, Image)> = commands
         .iter()
         .filter_map(|command| match command {
-            Command::CopyImage { src, dst, .. } => Some((*src, *dst)),
+            Command::CopyImage { src, dst, regions } => {
+                if *dst == Image(9) {
+                    assert_eq!(regions[0].extent, [48, 24, 1]);
+                }
+                Some((*src, *dst))
+            }
             Command::AverageSamples { .. } => Some((Image(0), Image(0))),
             _ => None,
         })
@@ -4866,7 +5325,7 @@ fn stencil_resolves_following_min_depth_run_on_copies_of_the_samples() {
     else {
         panic!("no average")
     };
-    assert_eq!(count, 64 * 32);
+    assert_eq!(count, 48 * 24);
     let encoded = uploaded(&recording, arguments);
     assert_eq!(
         [0, 8, 40].map(|at| double(encoded, at)),
@@ -4875,10 +5334,10 @@ fn stencil_resolves_following_min_depth_run_on_copies_of_the_samples() {
     assert_eq!(
         [16, 20, 24, 28, 32].map(|at| word(encoded, at)),
         [
-            64 * 32,
+            48 * 24,
             crate::metal::binding::AverageArguments::FOLLOW_DEPTH | 3,
-            64,
-            32,
+            48,
+            24,
             4
         ]
     );

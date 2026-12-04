@@ -228,11 +228,11 @@ stela_air_metadata_constructed(LLVMValueRef global)
 }
 
 /* Threadgroup memory is an internal AS3 global, undefined or zeroed as
- * Apple's compiler gives atomics, which Metal never initializes; constant
- * data is an initialized internal or private AS2 constant, or a global
- * constructors compute. An initialized internal or private constant of the
- * thread address space, such as a C++ template parameter object Apple's
- * compiler copies from, is constant data too: nothing can write it. */
+ * Apple's compiler gives atomics, which Metal never initializes. Constant
+ * data includes initialized internal or private AS2 constants, defined
+ * zero-initialized AS2 constants with external linkage (as emitted by Dawn),
+ * and globals computed by constructors. Initialized internal or private
+ * constants in the thread address space are also read-only data. */
 bool
 stela_air_metadata_global(struct stela_air_metadata *t, LLVMValueRef global,
                           struct stela_air_global *info)
@@ -242,15 +242,34 @@ stela_air_metadata_global(struct stela_air_metadata *t, LLVMValueRef global,
    unsigned space = LLVMGetPointerAddressSpace(LLVMTypeOf(global));
    LLVMLinkage linkage = LLVMGetLinkage(global);
    bool constant = LLVMIsGlobalConstant(global);
+   bool zero = initializer && LLVMIsNull(initializer);
    bool threadgroup = space == 3 && !constant && linkage == LLVMInternalLinkage && initializer &&
-                      ((LLVMIsUndef(initializer) && !LLVMIsPoison(initializer)) ||
-                       LLVMIsNull(initializer));
-   bool data = ((space == 2 || space == 0) && constant && initializer &&
-                (linkage == LLVMInternalLinkage || linkage == LLVMPrivateLinkage)) ||
+                      (zero || (LLVMIsUndef(initializer) && !LLVMIsPoison(initializer)));
+   bool local = linkage == LLVMInternalLinkage || linkage == LLVMPrivateLinkage;
+   bool external_zero = space == 2 && linkage == LLVMExternalLinkage && zero;
+   bool data = (constant && initializer && ((local && (space == 2 || space == 0)) || external_zero)) ||
                (t->constructed && stela_air_metadata_constructed(global));
-   if ((!threadgroup && !data) || LLVMIsThreadLocal(global) || LLVMIsExternallyInitialized(global) ||
-       (section && *section))
-      return fail(t, STELA_AIR_TARGET, "unsupported global storage or initializer ABI");
+   bool thread_local = LLVMIsThreadLocal(global);
+   bool external_init = LLVMIsExternallyInitialized(global);
+   bool has_section = section && *section;
+   if ((!threadgroup && !data) || thread_local || external_init || has_section) {
+      const char *initializer_kind = "value";
+      if (!initializer)
+         initializer_kind = "missing";
+      else if (LLVMIsPoison(initializer))
+         initializer_kind = "poison";
+      else if (LLVMIsUndef(initializer))
+         initializer_kind = "undef";
+      else if (zero)
+         initializer_kind = "zero";
+
+      return fail(t, STELA_AIR_TARGET,
+                  "unsupported global storage or initializer ABI: address_space=%u linkage=%u "
+                  "constant=%u initializer=%s thread_local=%u external_init=%u section=%u constructors=%u",
+                  space, (unsigned)linkage, (unsigned)constant, initializer_kind,
+                  (unsigned)thread_local, (unsigned)external_init, (unsigned)has_section,
+                  (unsigned)t->constructed);
+   }
    size_t metadata_count;
    LLVMValueMetadataEntry *metadata = LLVMGlobalCopyAllMetadata(global, &metadata_count);
    LLVMDisposeValueMetadataEntries(metadata);

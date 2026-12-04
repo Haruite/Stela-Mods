@@ -5,7 +5,7 @@
 //! queue for tracked resources, fences between encoders and events between
 //! command buffers for untracked ones.
 use super::plan::{Buffer, Case, Output, Plan, Step, Texture};
-use super::values::{Dtype, Random, f32s, u32s};
+use super::values::{Dtype, Random, f32s, floats, u32s};
 use serde_json::json;
 
 const SOURCE: &str = "sequences.metal";
@@ -1288,12 +1288,98 @@ fn shared_depth(plan: &mut Plan, library: &str) {
     }
 }
 
+/// Composite a translucent rounded shape over a loaded, opaque target.
+/// Fully transparent corners must retain the background, while soft edges
+/// and interior pixels use premultiplied alpha.
+fn rounded_mask_composite(plan: &mut Plan, library: &str) {
+    let size = 8u32;
+    let background = [0.125, 0.375, 0.625, 1.0];
+    let tint = [0.75, 0.5, 0.25, 1.0];
+    let corner_offset = |pixel| ((f64::from(pixel) + 0.5 - 4.0).abs() - 2.0).max(0.0);
+    let mut mask = Vec::new();
+    let mut expected = Vec::new();
+    for y in 0..size {
+        for x in 0..size {
+            let distance_squared = corner_offset(x).powi(2) + corner_offset(y).powi(2);
+            let coverage = if distance_squared > 4.0 {
+                0.0
+            } else if distance_squared > 2.0 {
+                0.5
+            } else {
+                1.0
+            };
+            let texel = tint.map(|value| value * coverage);
+            mask.extend(texel);
+            // frag_halve scales the premultiplied color and alpha together.
+            let alpha = 0.5 * texel[3];
+            expected.extend(
+                texel
+                    .into_iter()
+                    .zip(background)
+                    .map(|(src, dst)| src * 0.5 + dst * (1.0 - alpha)),
+            );
+        }
+    }
+    for (name, split) in [
+        ("sequence.render_rounded_mask.encoders", false),
+        ("sequence.render_rounded_mask.command_buffers", true),
+    ] {
+        let draw_background = Step::render(
+            "vert_rect",
+            "frag_constant",
+            json!({
+                "colors": [{"texture": "color", "clear": background}],
+                "primitive": "triangle_strip",
+                "vertex_count": 4
+            }),
+        )
+        .bind_stage("vertex", &[("full", 0)])
+        .bind_stage("fragment", &[("background", 0)]);
+        let composite = Step::render(
+            "vert_rect",
+            "frag_halve",
+            json!({
+                "colors": [{"texture": "color", "blend": {
+                    "src_rgb": "one", "dst_rgb": "one_minus_source_alpha",
+                    "src_alpha": "one", "dst_alpha": "one_minus_source_alpha"
+                }}],
+                "primitive": "triangle_strip",
+                "vertex_count": 4
+            }),
+        )
+        .bind_stage("vertex", &[("full", 0)])
+        .bind_textures(&[("mask", 0)]);
+        let composite = if split {
+            composite.new_command_buffer()
+        } else {
+            composite
+        };
+        plan.add(
+            Case::sequence(name, library, vec![draw_background, composite])
+                .buffer(Buffer::data("full", 0, f32s(&[-1.0, -1.0, 1.0, 1.0])).unbound())
+                .buffer(Buffer::data("background", 0, f32s(&background)).unbound())
+                .texture(
+                    Texture::d2("mask", "rgba16float", size, size)
+                        .usage(&["read"])
+                        .data(floats(Dtype::F16, &mask)),
+                )
+                .texture(Texture::d2("color", "rgba16float", size, size).usage(&["render"]))
+                .output(Output::exact(
+                    "color",
+                    Dtype::F16,
+                    floats(Dtype::F16, &expected),
+                )),
+        );
+    }
+}
+
 pub fn build(plan: &mut Plan) {
     let library = plan.library("sequences", SOURCE, &[], super::plan::LATEST);
     let mut rng = Random::new(5150);
     compute(plan, &library, &mut rng);
     indirect(plan, &library);
     passes(plan, &library);
+    rounded_mask_composite(plan, &library);
     shared_depth(plan, &library);
     indirect_commands(plan, &library, &mut rng);
     indirect_commands_more(plan, &library, &mut rng);

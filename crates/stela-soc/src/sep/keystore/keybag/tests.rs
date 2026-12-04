@@ -1294,6 +1294,19 @@ fn an_acm_password_check_validates_the_requests_context_only_with_the_right_pass
     let typed = acm::add_passphrase(&wrong, b"wrong horse", 1);
     assert_eq!(acm::ask(&mut sep.credentials, &mut entropy, 5, &typed).0, 0);
     let request = context(&mut sep, &mut entropy);
+    // LocalAuthentication records session data before checking the password.
+    let read = acm::read_context_data(&request, 11, false);
+    let write = acm::write_context_data(&request, 11, b"test data");
+    assert_eq!(
+        acm::ask(&mut sep.credentials, &mut entropy, 41, &read),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        acm::ask(&mut sep.credentials, &mut entropy, 40, &write),
+        (0, Vec::new())
+    );
+    assert!(!satisfied(&mut sep, &request));
+
     let refusal = verify(&mut sep, &wrong, &request).unwrap_err();
     assert_eq!(refusal.answer.unwrap().frame.parameter, BAD_PASSCODE_STATUS);
     assert!(!satisfied(&mut sep, &request));
@@ -1303,6 +1316,10 @@ fn an_acm_password_check_validates_the_requests_context_only_with_the_right_pass
     assert_eq!(acm::ask(&mut sep.credentials, &mut entropy, 5, &typed).0, 0);
     assert_eq!(verify(&mut sep, &right, &request), Ok(vec![0; 8]));
     assert!(satisfied(&mut sep, &request));
+    assert_eq!(
+        acm::ask(&mut sep.credentials, &mut entropy, 41, &read),
+        (0, b"test data".to_vec())
+    );
     // The bag stays locked and the passphrase's own context gains nothing.
     assert_eq!(sep.ss(SESSION_BAG), 1);
     assert!(!satisfied(&mut sep, &right));

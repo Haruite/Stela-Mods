@@ -33,9 +33,9 @@
 //! 0xfffffe00092954b8, names in `__cmdTable` 0xfffffe000cb3cc78); [`acm`]
 //! cites it per command. [`acm::Credentials`] serves context create and
 //! delete, handle queries, externalization, PassphraseEntered credentials,
-//! credential queries and removal, DeviceOwner policy verification
-//! ([`policy`]), the logging level and the environment variables
-//! ([`environment`]).
+//! credential queries and removal, policy verification and boolean ACL
+//! constraints ([`policy`]), context data ([`context_data`]), the logging
+//! level and the environment variables ([`environment`]).
 //! Every other command is refused with [`UNSUPPORTED`] and named once in the
 //! diagnostics.
 //!
@@ -47,6 +47,7 @@
 //! through [`Link`] and, when the passphrase opens the user's keybag, grants
 //! PasscodeValidated to the request's context.
 mod acm;
+mod context_data;
 mod environment;
 mod policy;
 #[cfg(test)]
@@ -120,6 +121,17 @@ pub fn request(
     credentials: &mut Credentials,
     entropy: &mut dyn Entropy,
 ) -> Result<Frame, Refusal> {
+    request_at(frame, payload, credentials, entropy, 0)
+}
+
+/// Run a command at the device's current system counter value.
+pub(super) fn request_at(
+    frame: Frame,
+    payload: &mut dyn Payload,
+    credentials: &mut Credentials,
+    entropy: &mut dyn Entropy,
+    now: u64,
+) -> Result<Frame, Refusal> {
     let length = usize::from(u16::from_le_bytes([frame.opcode, frame.parameter]));
     if frame.tag != PAYLOAD || !(OBSERVABLE_BYTES..=LARGEST_REQUEST).contains(&length) {
         return Err(Refusal::answered(
@@ -152,9 +164,9 @@ pub fn request(
         argument: command[5],
         version: command[7],
     };
-    let status = match credentials.execute(head, &command[COMMAND_BYTES..], entropy) {
+    let status = match credentials.execute(head, &command[COMMAND_BYTES..], entropy, now) {
         Ok(served) => {
-            output.extend_from_slice(&served);
+            output.extend_from_slice(&Zeroizing::new(served));
             0
         }
         Err(acm::Failure::Acm(code)) => code as u32,
@@ -168,6 +180,7 @@ pub fn request(
             ));
         }
     };
+    let output = Zeroizing::new(output);
     payload
         .output(&output)
         .map_err(|reason| Refusal::answered(reason, Answer::frame(failure(frame))))?;

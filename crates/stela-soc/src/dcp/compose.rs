@@ -154,6 +154,8 @@ pub struct Compose {
     layers: Vec<Layer>,
     damage: Option<Range<usize>>,
     pages: Pages,
+    /// A position-only update of the existing cursor bypasses the GPU queue.
+    cursor_preview: bool,
     done: Arc<Handoff<Composition>>,
 }
 
@@ -164,6 +166,7 @@ impl Compose {
         layers: Vec<Layer>,
         damage: Option<Range<usize>>,
         pages: Pages,
+        cursor_preview: bool,
     ) -> (Self, Arc<Handoff<Composition>>) {
         let done = Handoff::new();
         (
@@ -173,6 +176,7 @@ impl Compose {
                 layers,
                 damage,
                 pages,
+                cursor_preview,
                 done: Arc::clone(&done),
             },
             done,
@@ -187,6 +191,7 @@ impl Compose {
             layers,
             damage,
             pages,
+            cursor_preview,
             done,
         } = self;
         let mut missed = false;
@@ -199,17 +204,23 @@ impl Compose {
         };
         // The GPU composes the frame where the sink can; the CPU otherwise.
         let physical = |iova: u64| pages.physical(iova);
-        let offered = sink.try_present_gpu(&layers, damage.clone(), &physical);
-        let (result, declined) = match offered {
-            Ok(GpuPresent::Taken) => {
-                composed.forget();
-                (Ok(()), None)
-            }
-            Ok(GpuPresent::Declined(reason)) => (
+        let (result, declined) = if cursor_preview {
+            (
                 scanout::present(sink.as_mut(), &layers, damage, read, &mut composed),
-                Some(reason),
-            ),
-            Err(error) => (Err(error), None),
+                None,
+            )
+        } else {
+            match sink.try_present_gpu(&layers, damage.clone(), &physical) {
+                Ok(GpuPresent::Taken) => {
+                    composed.forget();
+                    (Ok(()), None)
+                }
+                Ok(GpuPresent::Declined(reason)) => (
+                    scanout::present(sink.as_mut(), &layers, damage, read, &mut composed),
+                    Some(reason),
+                ),
+                Err(error) => (Err(error), None),
+            }
         };
         done.put(Composition {
             sink,

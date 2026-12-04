@@ -369,6 +369,26 @@ fn vulkan_failures_map_to_metal_errors() {
 }
 
 #[test]
+fn nvk_avoids_optional_large_compressed_image_allocations() {
+    use super::allow_dedicated_image_memory;
+    use crate::metal::vulkan::DriverId;
+
+    let large = 2 << 20;
+    let uncompressed = vk::MemoryDedicatedRequirements::default();
+    let preferred = vk::MemoryDedicatedRequirements::default().prefers_dedicated_allocation(true);
+    let required = preferred.requires_dedicated_allocation(true);
+    let nvk = DriverId::MesaNvk;
+    assert!(allow_dedicated_image_memory(nvk, large, &uncompressed));
+    assert!(allow_dedicated_image_memory(nvk, large - 1, &preferred));
+    assert!(!allow_dedicated_image_memory(nvk, large, &preferred));
+    assert!(allow_dedicated_image_memory(nvk, large, &required));
+
+    for driver in [DriverId::MesaRadv, DriverId::IntelOpenSourceMesa] {
+        assert!(allow_dedicated_image_memory(driver, large, &preferred));
+    }
+}
+
+#[test]
 fn a_small_bar_is_noted_and_a_full_one_is_not() {
     use crate::metal::vulkan::{
         MemoryHeapFlags,

@@ -177,11 +177,29 @@ impl<B: Backend, C: Compiler> Service<B, C> {
         commands: &mut CommandBuffer,
         stream_bytes: &[u8],
     ) -> Result<(), Fault> {
+        // The guest reports IOSurface uses at submission, after the
+        // encoding entries. Their identities are needed while replaying
+        // each encoder, so it can publish writes before the next one.
+        for entry in Stream::new(stream_bytes, Some) {
+            let (code, payload) = entry?;
+            if code == CommandBufferCode::SurfaceUse.raw() {
+                self.command_buffer(
+                    connection,
+                    commands,
+                    CommandBufferCode::SurfaceUse,
+                    payload,
+                )?;
+            }
+        }
+
         let deferral = Fault::from(DEFERRED);
         let mut deferred = false;
         let mut stream = Stream::new(stream_bytes, CommandCode::from_raw);
         let replayed = stream.try_for_each(|entry| {
             let (code, payload) = entry?;
+            if matches!(code, CommandCode::CommandBuffer(CommandBufferCode::SurfaceUse)) {
+                return Ok(());
+            }
             match self.replay(connection, commands, code, payload) {
                 Err(fault) if fault == deferral && self.device.deferred() => {
                     deferred = true;
@@ -293,7 +311,12 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                 let texture = match buffer {
                     0 => Some(self.object::<TextureId>(connection, object)?),
                     1 => {
-                        self.buffer_ref(connection, object)?;
+                        let buffer = self.buffer_ref(connection, object)?;
+                        commands.note_surface_buffer(
+                            buffer.buffer,
+                            surface,
+                            self.device.surface_generation(surface),
+                        );
                         None
                     }
                     kind => {
@@ -383,31 +406,6 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             bytes_per_row: record.bytes_per_row,
             bytes_per_image: record.bytes_per_image,
         })
-    }
-
-    /// The `gpuResourceID` of the texture `handle` names, null for nil.
-    fn texture_id(&self, connection: NonZeroU64, handle: u64) -> Result<ResourceId, Fault> {
-        if handle == 0 {
-            return Ok(ResourceId::NULL);
-        }
-        Ok(self
-            .device
-            .texture_resource_id(self.object::<TextureId>(connection, handle)?)?)
-    }
-
-    /// Notes the texture `handle` names, nil for none, bound for shaders
-    /// ([`Device::note_texture_binding`](crate::metal::device::Device::note_texture_binding)).
-    fn note_bound(
-        &self,
-        connection: NonZeroU64,
-        commands: &mut CommandBuffer,
-        handle: u64,
-    ) -> Result<(), Fault> {
-        if handle != 0 {
-            let id = self.object::<TextureId>(connection, handle)?;
-            self.device.note_texture_binding(commands, id);
-        }
-        Ok(())
     }
 
     /// The `gpuResourceID` of the sampler `handle` names, null for nil.

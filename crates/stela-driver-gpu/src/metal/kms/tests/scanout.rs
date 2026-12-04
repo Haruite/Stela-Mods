@@ -220,7 +220,8 @@ fn the_display_switches_between_the_rates_of_its_size_the_guest_can_be_told_of()
 fn the_gpu_composes_into_the_shared_hidden_buffer_and_its_frame_flips() {
     let mut card = Card::new(vec![mode(2, 4, PREFERRED)]);
     let mut display = Display::take(&mut card, (2, 4)).unwrap();
-    let shared = display.share_buffers().unwrap().unwrap();
+    let close = |fd| panic!("unexpected close of scanout descriptor {fd}");
+    let shared = display.share_buffers(close).unwrap().unwrap();
     let framebuffers: Vec<u32> = display.buffers.iter().map(|b| b.framebuffer).collect();
     assert_eq!(shared.map(|s| s.framebuffer).to_vec(), framebuffers);
     assert!(shared.iter().all(|s| s.fd >= 1000 && s.pitch >= 8));
@@ -243,7 +244,7 @@ fn the_gpu_composes_into_the_shared_hidden_buffer_and_its_frame_flips() {
     // Where a request must wait, nothing is shared, and a frame drawn
     // waits for its flip until a newer frame drawn over it replaces it.
     display.drm.immediate = false;
-    assert!(display.share_buffers().is_none());
+    assert!(display.share_buffers(close).is_none());
     display.present_drawn().unwrap();
     assert!(display.queued());
     let (_, rows) = display.draw_rows(Some(0..1));

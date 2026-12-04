@@ -120,6 +120,51 @@ fn color_depth_and_stencil_attachments() {
 }
 
 #[test]
+fn explicit_render_target_size_bounds_attachments() {
+    let mut color = texture(TextureType::D2, PixelFormat::Bgra8Unorm, 1);
+    color.width = 128;
+    color.height = 64;
+    let memoryless = TextureDescriptor {
+        width: 112,
+        options: ResourceOptions {
+            storage_mode: StorageMode::Memoryless,
+            ..color.options
+        },
+        ..color
+    };
+    let mut descriptor = pass();
+    descriptor.color_attachments[0] = Some(attachment(
+        target(1, &color),
+        StoreAction::Store,
+        [0.0; 4],
+    ));
+    descriptor.color_attachments[1] = Some(attachment(
+        target(2, &memoryless),
+        StoreAction::DontCare,
+        [0.0; 4],
+    ));
+    let capabilities = capabilities();
+    for (width, height, extent) in [
+        (0, 0, [112, 64]),
+        (77, 0, [77, 64]),
+        (0, 23, [112, 23]),
+        (77, 23, [77, 23]),
+    ] {
+        descriptor.render_target_width = width;
+        descriptor.render_target_height = height;
+        let plan = render_pass(&capabilities, &descriptor).unwrap();
+        assert_eq!(plan.extent, extent);
+    }
+    descriptor.render_target_width = 113;
+    assert_eq!(
+        render_pass(&capabilities, &descriptor),
+        Err(Error::Invalid(
+            "render target size exceeds the smallest attachment"
+        ))
+    );
+}
+
+#[test]
 fn layered_mip_and_depth_plane_targets() {
     let array = texture(TextureType::D2Array, PixelFormat::Rgba8Unorm, 1);
     let mut volume = texture(TextureType::D3, PixelFormat::Rgba8Unorm, 1);

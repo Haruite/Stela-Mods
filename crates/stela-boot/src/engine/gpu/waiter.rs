@@ -244,9 +244,16 @@ unsafe extern "C" fn run(argument: *mut c_void) {
 /// waits keep failing.
 fn wait(file: c_int, handle: u32, watch: &Watch) {
     let generation = watch.generation;
-    let mut next = value(file, handle).unwrap_or(0) + 1;
+    let reached = value(file, handle).unwrap_or(0);
+    let mut next = reached + 1;
     let mut failures = 0;
     WAITERS.waiting(watch.service, generation);
+    // A submission may have completed before the waiter was installed.
+    // Publish that point before waiting for the next one.
+    if reached != 0 {
+        gate::completed_through(watch.service, watch.timeline, reached);
+        look_again();
+    }
     while WAITERS.stays(watch.service, generation) && failures < FAILURES {
         let mut point = next;
         let mut handles = handle;

@@ -175,13 +175,26 @@ static void loaded_ids_index_the_heap(void)
    assert(first->op == nir_op_iand);
    assert(nir_def_as_alu(first->src[0].src.ssa)->op == nir_op_unpack_64_2x32_split_y);
 
-   /* The integer-border twin is the high half without the Never flag. */
+   /* The integer-border twin omits flags in the high half. */
    deref = stela_metal_bind_sampler_id(&b, id, true, NULL);
    check_heap(deref, STELA_METAL_HEAP_SAMPLERS, nir_var_uniform, glsl_bare_sampler_type());
    nir_alu_instr *twin = nir_def_as_alu(deref->arr.index.ssa);
-   assert(twin->op == nir_op_iand && nir_src_as_uint(twin->src[1].src) == STELA_METAL_SAMPLER_PIXELS - 1);
+   assert(twin->op == nir_op_iand && nir_src_as_uint(twin->src[1].src) == STELA_METAL_SAMPLER_INDEX_MASK);
    assert(nir_def_as_alu(twin->src[0].src.ssa)->op == nir_op_unpack_64_2x32_split_y);
    assert(nir_def_as_alu(twin->src[0].src.ssa)->src[0].src.ssa == id);
+
+   nir_def *flags;
+   assert(!stela_metal_bind_xr_border(&b, NULL, id, &flags, NULL));
+   uint64_t xr = (uint64_t)STELA_AIR_XR_BORDER_OPAQUE_BLACK <<
+                 (32 + STELA_METAL_SAMPLER_XR_BORDER_SHIFT);
+   id = nir_imm_int64(&b, 0x0000000700000005ull | xr);
+   b.constant_fold_alu = true;
+   deref = stela_metal_bind_xr_border(&b, NULL, id, &flags, NULL);
+   check_heap(deref, STELA_METAL_HEAP_SAMPLERS, nir_var_uniform, glsl_bare_sampler_type());
+   assert(nir_src_as_uint(deref->arr.index) == 6);
+   assert(nir_src_as_uint(nir_src_for_ssa(flags)) == STELA_AIR_XR_BORDER_OPAQUE_BLACK);
+   deref = stela_metal_bind_sampler_id(&b, id, true, NULL);
+   assert(nir_src_as_uint(deref->arr.index) == 7);
    ralloc_free(b.shader);
 }
 

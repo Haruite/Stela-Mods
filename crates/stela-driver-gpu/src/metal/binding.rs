@@ -134,8 +134,11 @@ impl ResourceId {
     pub const SAMPLER_MIPPED: u32 = 1 << 29;
     /// The bit of a sampler that takes pixel coordinates, which shaders
     /// divide by the base level's size: its Vulkan samplers are normalized.
-    /// The integer-border index lies below it.
     pub const SAMPLER_PIXELS: u32 = 1 << 28;
+    /// The color and reduction flags for an XR border sampler.
+    pub const SAMPLER_XR_BORDER_SHIFT: u32 = 24;
+    pub const SAMPLER_XR_BORDER_MASK: u32 = 0x0f << Self::SAMPLER_XR_BORDER_SHIFT;
+    pub const SAMPLER_INDEX_MASK: u32 = (1 << Self::SAMPLER_XR_BORDER_SHIFT) - 1;
     /// The bits of a sampler that shaders apply themselves, whose samples
     /// read the sampler's flags.
     pub const SAMPLER_SHADED: u32 = Self::SAMPLER_CUBIC | Self::SAMPLER_PIXELS;
@@ -143,14 +146,20 @@ impl ResourceId {
     /// A sampler's ID: its float-border descriptor, its integer-border twin,
     /// and its `SAMPLER_*` flags.
     pub const fn sampler(float: u32, integer: u32, flags: u32) -> Self {
-        debug_assert!(integer & !(Self::SAMPLER_PIXELS - 1) == 0);
-        debug_assert!(flags & (Self::SAMPLER_PIXELS - 1) == 0);
+        debug_assert!(integer <= Self::SAMPLER_INDEX_MASK);
+        debug_assert!(flags & Self::SAMPLER_INDEX_MASK == 0);
         Self::new(float, integer | flags)
     }
 
     /// A sampler ID's integer-border descriptor.
     pub const fn sampler_integer(self) -> u32 {
-        self.high() & (Self::SAMPLER_PIXELS - 1)
+        self.high() & Self::SAMPLER_INDEX_MASK
+    }
+
+    /// The number of consecutive sampler descriptors this ID owns.
+    pub const fn sampler_count(self) -> u32 {
+        1 + (self.high() & Self::SAMPLER_XR_BORDER_MASK != 0) as u32
+            + (self.sampler_integer() != self.low()) as u32
     }
 
     /// A texture's ID: its read descriptor, and its `levels` write
@@ -1211,7 +1220,8 @@ impl HeapLayout {
         let samplers = limits
             .max_descriptor_set_update_after_bind_samplers
             .min(limits.max_per_stage_update_after_bind_samplers)
-            .min(limits.max_sampler_allocation_count);
+            .min(limits.max_sampler_allocation_count)
+            .min(ResourceId::SAMPLER_INDEX_MASK + 1);
         // Storage indices leave the high half's flag and level count bits free.
         let storage = storage.min(ResourceId::MAX_STORAGE);
         Self {
@@ -1559,6 +1569,15 @@ mod tests {
             ("STELA_METAL_SAMPLER_CUBIC", ResourceId::SAMPLER_CUBIC),
             ("STELA_METAL_SAMPLER_MIPPED", ResourceId::SAMPLER_MIPPED),
             ("STELA_METAL_SAMPLER_PIXELS", ResourceId::SAMPLER_PIXELS),
+            (
+                "STELA_METAL_SAMPLER_XR_BORDER_SHIFT",
+                ResourceId::SAMPLER_XR_BORDER_SHIFT,
+            ),
+            (
+                "STELA_METAL_SAMPLER_XR_BORDER_MASK",
+                ResourceId::SAMPLER_XR_BORDER_MASK,
+            ),
+            ("STELA_METAL_SAMPLER_INDEX_MASK", ResourceId::SAMPLER_INDEX_MASK),
             (
                 "STELA_METAL_TABLE_BUFFER_ADDRESSES",
                 ArgumentTable::BUFFER_ADDRESSES_OFFSET,

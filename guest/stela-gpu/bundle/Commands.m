@@ -147,7 +147,15 @@ static void name_functions(id object, NSMutableSet *seen, NSMutableString *names
 	}
 }
 
+/* An attachment's seed field in the command stream and its IOSurface,
+ * kept alive by the command buffer's texture references. */
+typedef struct {
+	size_t offset;
+	IOSurfaceRef surface;
+} StelaAttachmentSeed;
+
 @implementation StelaGPUCommandBuffer {
+	NSMutableData *_attachmentSeeds;
 	dispatch_group_t _scheduling;
 	dispatch_group_t _completion;
 	NSMutableArray *_scheduledHandlers, *_completedHandlers;
@@ -446,6 +454,21 @@ static StelaGPUTexture *copied_root(id object)
 	_seeds = nil;
 }
 
+/* The CPU can update an IOSurface between encoding and commit. The
+ * service needs the seed at submission to decide if the attachment must
+ * reload its planes before blending into them. Store offsets because the
+ * stream may have grown since the pass was encoded. */
+- (void)refreshAttachmentSeeds
+{
+	const StelaAttachmentSeed *attachments = _attachmentSeeds.bytes;
+	NSUInteger count = _attachmentSeeds.length / sizeof(*attachments);
+	for (NSUInteger i = 0; i < count; i++) {
+		uint32_t seed = IOSurfaceGetSeed(attachments[i].surface);
+		memcpy(_stream.bytes + attachments[i].offset, &seed, sizeof(seed));
+	}
+	_attachmentSeeds = nil;
+}
+
 /* Under the queue's lock, so serials follow the order of enqueue. */
 - (void)submit
 {
@@ -453,6 +476,7 @@ static StelaGPUTexture *copied_root(id object)
 	[_logState commandBufferStarted];
 	[_device flushIndirect];
 	[self reportSurfaces];
+	[self refreshAttachmentSeeds];
 	StelaCommitRequest request = {
 		.commands = stela_span(_stream.bytes, _stream.length),
 		.queue = _queue->_identity,
@@ -812,10 +836,9 @@ void stela_tile_size(id descriptor, NSUInteger *width, NSUInteger *height)
 	*height = h < 16 ? 16 : h > w ? w : h;
 }
 
-/* An attachment over an IOSurface names the surface and its seed, which a
- * CPU's writes change: the device then knows when the surface changed under
- * what it rendered there before. */
-static void pass_attachment(id attachment, StelaPassAttachmentRecord *record)
+/* An attachment over an IOSurface names its surface and records where
+ * submission will put the seed in the `begin` entry. */
+- (void)passAttachment:(id)attachment record:(StelaPassAttachmentRecord *)record in:(const StelaBeginRender *)begin
 {
 	StelaGPUTexture *texture = [attachment texture];
 	StelaGPUTexture *resolve = [attachment resolveTexture];
@@ -833,8 +856,20 @@ static void pass_attachment(id attachment, StelaPassAttachmentRecord *record)
 		.store_action = [attachment storeAction],
 		.store_action_options = [attachment storeActionOptions],
 		.surface = surface ? IOSurfaceGetID(surface) : 0,
-		.seed = surface ? IOSurfaceGetSeed(surface) : 0,
 	};
+	[self use:texture];
+	[self use:resolve];
+	if (surface) {
+		size_t seedOffset = (const uint8_t *)&record->seed - (const uint8_t *)begin;
+		StelaAttachmentSeed seed = {
+			.offset = _stream.length + sizeof(StelaCommandHeader) + seedOffset,
+			.surface = surface,
+		};
+		if (!_attachmentSeeds) {
+			_attachmentSeeds = [NSMutableData new];
+		}
+		[_attachmentSeeds appendBytes:&seed length:sizeof(seed)];
+	}
 }
 
 - (void)beginRender:(id)descriptor
@@ -843,20 +878,14 @@ static void pass_attachment(id attachment, StelaPassAttachmentRecord *record)
 	id colors = [descriptor colorAttachments];
 	for (NSUInteger i = 0; i < 8; i++) {
 		id color = [colors objectAtIndexedSubscript:i];
-		pass_attachment(color, &begin.color_attachments[i].attachment);
-		[self use:[color texture]];
-		[self use:[color resolveTexture]];
+		[self passAttachment:color record:&begin.color_attachments[i].attachment in:&begin];
 		MTLClearColor clear = [color clearColor];
 		memcpy(begin.color_attachments[i].clear_color, &clear, sizeof(clear));
 	}
 	id depth = [descriptor depthAttachment];
 	id stencil = [descriptor stencilAttachment];
-	pass_attachment(depth, &begin.depth_attachment.attachment);
-	pass_attachment(stencil, &begin.stencil_attachment.attachment);
-	[self use:[depth texture]];
-	[self use:[depth resolveTexture]];
-	[self use:[stencil texture]];
-	[self use:[stencil resolveTexture]];
+	[self passAttachment:depth record:&begin.depth_attachment.attachment in:&begin];
+	[self passAttachment:stencil record:&begin.stencil_attachment.attachment in:&begin];
 	begin.depth_attachment.clear_depth = [depth clearDepth];
 	begin.depth_attachment.resolve_filter = [depth depthResolveFilter];
 	begin.stencil_attachment.clear_stencil = [stencil clearStencil];

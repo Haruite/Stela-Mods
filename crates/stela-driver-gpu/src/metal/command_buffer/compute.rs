@@ -9,6 +9,7 @@
 //! when a stage-in layout's stride is dynamic.
 use super::{
     BoundPipeline, BufferRef, CommandBuffer, ComputePipelineState, DispatchShape, Encoder, Resolver,
+    Slot, SurfaceWrite,
 };
 use crate::metal::{
     abi::{BarrierScope, DispatchType},
@@ -48,6 +49,8 @@ pub(super) struct ComputeState {
     pub(super) stage_in: Option<StageInRegion>,
     /// `setImageblockWidth:height:`, or `None` for the threadgroup's.
     pub(super) imageblock_size: Option<[u32; 2]>,
+    /// Current texture bindings whose writes must reach IOSurface rows.
+    surface_textures: Vec<(u32, SurfaceWrite)>,
     /// `setBuffer:offset:attributeStride:atIndex:`'s stride of each buffer
     /// index.
     pub(super) attribute_strides: [Option<u32>; MAX_BUFFER_BINDINGS as usize],
@@ -75,6 +78,7 @@ impl CommandBuffer {
             bound: None,
             stage_in: None,
             imageblock_size: None,
+            surface_textures: Vec::new(),
             attribute_strides: [None; MAX_BUFFER_BINDINGS as usize],
         }));
         Ok(())
@@ -178,9 +182,19 @@ impl CommandBuffer {
         Ok(())
     }
 
-    pub fn set_compute_texture(&mut self, texture: ResourceId, index: u32) -> Result<()> {
-        compute(&mut self.encoder)?;
-        self.bindings.set_texture(Stage::Kernel, texture, index)
+    pub(crate) fn set_compute_texture(
+        &mut self,
+        texture: ResourceId,
+        index: u32,
+        surface: Option<SurfaceWrite>,
+    ) -> Result<()> {
+        let state = compute(&mut self.encoder)?;
+        self.bindings.set_texture(Stage::Kernel, texture, index)?;
+        state.surface_textures.retain(|&(slot, _)| slot != index);
+        if let Some(write) = surface {
+            state.surface_textures.push((index, write));
+        }
+        Ok(())
     }
 
     pub fn set_compute_sampler(
@@ -229,6 +243,7 @@ impl CommandBuffer {
         if !threadgroups.contains(&0) {
             self.note_dispatch(threadgroups, threads)?;
             self.recorder.push(Command::Dispatch(threadgroups));
+            self.note_compute_surface_writes();
         }
         Ok(())
     }
@@ -253,6 +268,7 @@ impl CommandBuffer {
         if !groups.contains(&0) {
             self.note_dispatch(groups, threads)?;
             self.recorder.push(Command::Dispatch(groups));
+            self.note_compute_surface_writes();
         }
         Ok(())
     }
@@ -293,6 +309,7 @@ impl CommandBuffer {
             buffer: indirect.buffer,
             offset,
         });
+        self.note_compute_surface_writes();
         Ok(())
     }
 
@@ -301,6 +318,7 @@ impl CommandBuffer {
         let state = compute(&mut self.encoder)?;
         ensure(!scope.is_empty(), "a barrier names a scope")?;
         let concurrent = state.dispatch_type == DispatchType::Concurrent;
+        self.flush_surface_writes();
         self.recorder.full_barrier();
         if concurrent {
             self.recorder.access(COMPUTE);
@@ -331,6 +349,53 @@ impl CommandBuffer {
         Ok(())
     }
 
+    /// Use the current shader and bindings for each dispatch. A texture
+    /// merely bound for sampling does not write its copy back into the rows.
+    fn note_compute_surface_writes(&mut self) {
+        let Encoder::Compute(state) = &self.encoder else {
+            unreachable!("a dispatch needs a compute encoder");
+        };
+        if self.surface_buffers.is_empty() && state.surface_textures.is_empty() {
+            return;
+        }
+        let interface = &state
+            .pipeline
+            .as_ref()
+            .expect("the dispatch's pipeline")
+            .interface;
+        if !self.surface_buffers.is_empty() {
+            let table = &self.bindings.tables[Slot::Stage(Stage::Kernel).index()];
+            for usage in interface
+                .buffers
+                .iter()
+                .filter(|usage| usage.access.writes())
+            {
+                if let Some(buffer) = table.buffers[usage.index as usize]
+                    && self
+                        .surface_buffers
+                        .iter()
+                        .any(|note| note.buffer == buffer.buffer)
+                    && !self.surface_buffer_writes.contains(&buffer.buffer)
+                {
+                    self.surface_buffer_writes.push(buffer.buffer);
+                }
+            }
+        }
+        for (index, write) in &state.surface_textures {
+            if interface
+                .textures
+                .iter()
+                .any(|usage| usage.index == *index && usage.access.writes())
+                && !self
+                    .surface_writes
+                    .iter()
+                    .any(|pending| pending.texture == write.texture)
+            {
+                self.surface_writes.push(write.clone());
+            }
+        }
+    }
+
     fn prepare_dispatch(
         &mut self,
         resolver: &mut dyn Resolver,
@@ -338,6 +403,13 @@ impl CommandBuffer {
         grid: [u32; 3],
         indirect: bool,
     ) -> Result<()> {
+        let serial = matches!(
+            &self.encoder,
+            Encoder::Compute(state) if state.dispatch_type == DispatchType::Serial
+        );
+        if serial {
+            self.flush_surface_writes();
+        }
         let state = compute(&mut self.encoder)?;
         let pipeline = state
             .pipeline
@@ -356,7 +428,6 @@ impl CommandBuffer {
             )?
         };
         let variant = resolver.compute_pipeline(pipeline, &specialization)?;
-        let serial = state.dispatch_type == DispatchType::Serial;
         let writes = pipeline
             .interface
             .buffers

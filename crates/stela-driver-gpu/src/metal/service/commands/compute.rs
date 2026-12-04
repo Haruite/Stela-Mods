@@ -2,8 +2,9 @@
 use super::{Payload, binding, grid, size};
 use crate::metal::{
     abi::{BarrierScope, DispatchType},
+    binding::ResourceId,
     command_buffer::CommandBuffer,
-    device::ComputePipelineId,
+    device::{ComputePipelineId, TextureId},
     service::{
         Service, boolean, decode, decode_bits,
         wire::{
@@ -93,9 +94,16 @@ impl<B: Backend, C: Compiler> Service<B, C> {
             }
             ComputeCode::SetTexture => {
                 let SetTexture { texture, index } = payload.record()?;
-                self.note_bound(connection, commands, texture)?;
-                let texture = self.texture_id(connection, texture)?;
-                commands.set_compute_texture(texture, binding(index)?)?;
+                let (resource, surface) = if texture == 0 {
+                    (ResourceId::NULL, None)
+                } else {
+                    let id = self.object::<TextureId>(connection, texture)?;
+                    (
+                        self.device.texture_resource_id(id)?,
+                        self.device.shader_surface_write(commands, id),
+                    )
+                };
+                commands.set_compute_texture(resource, binding(index)?, surface)?;
             }
             ComputeCode::SetSampler => {
                 let request: SetSampler = payload.record()?;

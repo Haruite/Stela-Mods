@@ -36,19 +36,30 @@ impl DisplayTarget {
 }
 
 impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
-    /// Imports a display's scanout buffers, each a dma-buf descriptor and
-    /// its bytes. Every descriptor is the driver's once this succeeds.
-    /// After an error the driver may have taken some, which it closes with
-    /// their memory: the caller leaves them all open.
-    pub fn share_scanouts(&self, buffers: &[(i32, u64)]) -> Result<DisplayTarget> {
-        let epoch = self.read_backs.generation.current();
+    /// The current display device's generation. Reopening it restores
+    /// imports that failed because the previous device was lost.
+    pub fn display_generation(&self) -> u64 {
+        self.read_backs.generation.current()
+    }
+
+    /// Imports the display's dma-bufs, clearing each descriptor the backend
+    /// takes. The caller still owns every remaining descriptor. `None`
+    /// means the service was busy past its wait bound.
+    pub fn share_scanouts(
+        &self,
+        buffers: &mut [(Option<i32>, u64)],
+    ) -> Option<Result<DisplayTarget>> {
         self.in_turn(|service| {
+            let epoch = self.display_generation();
             let device = service.device();
             let mut scanouts = Vec::new();
-            for &(fd, bytes) in buffers {
-                match device.import_scanout(fd, bytes) {
+            for (fd, bytes) in buffers {
+                match device.import_scanout(fd, *bytes) {
                     Ok(scanout) => scanouts.push(scanout),
                     Err(error) => {
+                        if matches!(error, Error::DeviceLost) {
+                            device.mark_lost();
+                        }
                         for scanout in scanouts {
                             device.release_scanout(scanout);
                         }
@@ -57,7 +68,8 @@ impl<B: Backend, C: Compiler + 'static> SharedService<B, C> {
                 }
             }
             Ok(DisplayTarget { epoch, scanouts })
-        })?
+        })
+        .ok()
     }
 
     /// Frees `target`'s buffers once no composition writes them; those of a

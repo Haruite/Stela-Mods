@@ -31,7 +31,7 @@ use super::pass_times::{
 };
 use super::{
     BufferId, ComputePipelineId, CounterBufferId, Device, EventId, RenderPipelineId, Slab,
-    TextureId,
+    TextureId, completed_before_marker,
 };
 use crate::metal::{
     abi::{
@@ -537,18 +537,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // Copy the descriptors so the pass can borrow them while views are
         // created.
         let textures = self.pass_textures(request)?;
-        // A pass writes its attachments and resolve textures.
+        // Color attachments are handled below, after choosing their storage.
         let written = request
-            .color_attachments
+            .depth_attachment
             .iter()
-            .flatten()
-            .map(|color| (color.texture, color.resolve))
-            .chain(
-                request
-                    .depth_attachment
-                    .iter()
-                    .map(|depth| (depth.texture, depth.resolve)),
-            )
+            .map(|depth| (depth.texture, depth.resolve))
             .chain(
                 request
                     .stencil_attachment
@@ -685,13 +678,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             };
             let stores = !attached.memoryless
                 && attached.store_op == crate::metal::vulkan::AttachmentStoreOp::Store;
+            let texture = attached.view.texture;
             let actions = super::resources::PlaneActions {
                 loads: color.load_action == LoadAction::Load,
                 stores,
                 settled: color.store_action == StoreAction::Store,
                 surface: request.color_attachments[index]
-                    .as_ref()
-                    .and_then(|color| color.surface),
+                    .and_then(|color| color.surface)
+                    .or_else(|| commands.texture_surface(texture)),
             };
             plan.inputs.extended_planes[index] = self.extended_pass_planes(
                 attached.view.texture,
@@ -700,6 +694,20 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 actions,
                 &mut commands.planes,
             )?;
+            if let Some((surface, _)) = actions.surface
+                && plan.inputs.extended_planes[index].is_none()
+            {
+                let root = self.aligned_root(texture).unwrap_or(texture);
+                plan.surface_stores
+                    .push((index, self.surface_write(texture, root, surface)));
+            } else {
+                self.note_texture_write(commands, texture);
+            }
+            if let Some((resolve, ..)) =
+                request.color_attachments[index].and_then(|color| color.resolve)
+            {
+                self.note_texture_write(commands, resolve);
+            }
         }
         // Framebuffer reads access each color attachment's raw texels, of
         // the attachment or, where no view of it reads them or the backend
@@ -902,6 +910,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             visibility_results: plan.visibility_results,
             sample_locations: plan.sample_locations,
             inputs: plan.inputs,
+            surface_stores: plan.surface_stores,
             note: plan.note,
         })
     }
@@ -925,12 +934,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.ensure_admission()?;
         let serial = self.submitted + 1;
         let completion = (self.timeline, serial);
-        let finished = self
-            .flush_indirect_writes()
-            .and_then(|()| commands.finish(&mut self.resolver(), completion));
+        let finished = self.flush_indirect_writes().and_then(|()| {
+            self.refresh_plane_aliases(&mut commands);
+            commands.finish(&mut self.resolver(), completion)
+        });
         // Aligned copies are refreshed from their rows first, and those it
         // wrote copied back into them last.
-        if finished.is_ok() {
+        let copy_cache = if finished.is_ok() {
             let written = core::mem::take(&mut commands.aligned_writes);
             let surfaces = core::mem::take(&mut commands.surfaces);
             let writes = core::mem::take(&mut commands.written);
@@ -942,9 +952,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     ..Default::default()
                 });
             }
-            let (lead, tail) = self.aligned_copy_commands(&written, &surfaces, &seeds, &writes);
+            let (lead, tail, cache) =
+                self.aligned_copy_commands(&written, &surfaces, &seeds, &writes);
             commands.surround(lead, tail);
-        }
+            cache
+        } else {
+            None
+        };
         // Applied once the recording reaches the queue.
         let planes = core::mem::take(&mut commands.planes);
         let recording = commands.into_recording();
@@ -1071,6 +1085,13 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         self.timing
             .add(Phase::CommitSubmit, whole.saturating_sub(reclaim + record));
         advanced?;
+        // A different Metal queue can submit while this one waits for an
+        // event. It must refresh the rows itself if these copies are held.
+        if let Some(cache) = copy_cache
+            && !self.queue.held.iter().any(|held| held.serial == serial)
+        {
+            self.publish_aligned_copy_cache(cache);
+        }
         Ok(serial)
     }
 
@@ -1915,23 +1936,17 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
     }
 
-    /// [`Self::poll`] taking the completion marker's serial as the queue's
-    /// timeline, and asking only for the late timeline while work completes
-    /// there: a guest's
-    /// poll then needs no driver query (a host kernel call a guest
-    /// processor waits for the boot processor to serve) even while held
-    /// work keeps completion from being published, and even when nothing
-    /// new completed. The marker never leads the timeline, so the answer
-    /// may lag, never lead. A loss is still noticed by the platform's look,
-    /// which asks the driver whenever the marker shows nothing new.
+    /// [`Self::poll`] using the marker's lower bound for the main timeline.
+    /// The guest avoids a driver query even if it sees no new completion.
+    /// The platform's completion waiter or device look confirms the marked
+    /// submission. Work on the late timeline still needs its own query.
     pub fn poll_marked(&mut self) -> Result<u64> {
-        // Work completing on the late timeline still asks for that
-        // timeline alone: the marker stands for the queue's own timeline
-        // whatever was submitted late, as every late submission writes it
-        // only after everything submitted before it.
-        match self.marker_serial() {
-            Some(marked) => {
-                let result = self.poll_inner(Some(marked.max(self.completed)), true);
+        match self.completion_word() {
+            Some(word) => {
+                // SAFETY: this device owns the mapped word.
+                let low = unsafe { word.as_ref() }.load(core::sync::atomic::Ordering::Acquire);
+                let known = completed_before_marker(self.submitted, low);
+                let result = self.poll_inner(known, true);
                 if result == Err(Error::DeviceLost) {
                     self.mark_lost();
                 }
@@ -1941,21 +1956,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
     }
 
-    /// The serial the completion marker shows, widened from its 32 bits
-    /// against the newest serial submitted.
-    fn marker_serial(&self) -> Option<u64> {
-        let word = self.completion_word()?;
-        // SAFETY: the word is this device's mapped marker, alive with it.
-        let low = u64::from(unsafe { word.as_ref() }.load(core::sync::atomic::Ordering::Acquire));
-        let value = (self.submitted & !0xffff_ffff) | low;
-        if value > self.submitted {
-            value.checked_sub(1 << 32)
-        } else {
-            Some(value)
-        }
-    }
-
-    fn poll_inner(&mut self, known: Option<u64>, trusted: bool) -> Result<u64> {
+    fn poll_inner(&mut self, known: Option<u64>, skip_stalled_query: bool) -> Result<u64> {
         self.advance()?;
         if self.lost {
             return Err(Error::DeviceLost);
@@ -1973,19 +1974,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         let timeline = match known {
             // A value that shows no progress may hide a loss, which only the
             // driver's answer says.
-            Some(timeline) if trusted || (!self.late_in_flight() && timeline > self.completed) => {
-                // The backend recycles what finished submissions held, as
-                // after a query; else it asks the driver itself once enough
-                // wait. The marker shows the submission at `timeline` writing
-                // it, not finished: the queue runs its submissions in order,
-                // so every earlier one is.
-                let passed = if trusted {
-                    timeline.saturating_sub(1)
-                } else {
-                    timeline
-                };
-                if passed != 0 {
-                    self.backend.timeline_passed(self.timeline, passed);
+            Some(timeline)
+                if skip_stalled_query || (!self.late_in_flight() && timeline > self.completed) =>
+            {
+                if timeline != 0 {
+                    self.backend.timeline_passed(self.timeline, timeline);
                 }
                 timeline
             }
@@ -2240,9 +2233,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         // A held command buffer that finished frees what waited for it even
         // when `completed` passed it while it was held.
         self.completed = self.completed.max(completed);
-        // Each release waits only for the command buffers that may read it
-        // (`pins`), and whole memory for any that went to the GPU before it
-        // too: another connection's held work does not keep it.
+        // Releases that may unmap memory also wait for earlier submissions
+        // from other connections, as they may contain implicit references.
         // A bounded retirement (the boot processor's look, whose guest
         // waits meanwhile) stops destroying once its budget is spent and
         // leaves the rest, in order, for the next.
@@ -2269,8 +2261,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         self.deferred = kept;
         self.peak_pinned = self.peak_pinned.max(pinned);
+        // An argument buffer can retain the index as well as the image.
         self.descriptors
-            .retire_with(|release| !self.queue.reads(release));
+            .retire_with(|release| !self.queue.reaches_memory(release));
         self.execution_sets.retire(self.freeable());
         outcome
     }
@@ -2853,12 +2846,10 @@ impl<B: Backend, C: Compiler> Resolver for DeviceResolver<'_, B, C> {
 /// Has the segment that signals `completion` write `serial`'s low 32 bits to
 /// the completion marker `marker` after all its work: a barrier makes every
 /// earlier write in submission order available to the host first, and one
-/// after the write flushes the word itself. So a host that reads the serial
-/// there may treat every timeline serial through it as complete, as the
-/// timeline's own value would say, without asking the driver. A held
-/// command buffer whose completion later moves to the late timeline still
-/// writes only after everything submitted before it, so a lower value it
-/// writes late claims nothing that is not done.
+/// after the write flushes the word itself. The write establishes
+/// completion of earlier main-timeline submissions. Its own submission
+/// can still be pending. A submission moved to the late timeline may
+/// write an older serial, so the marker is only a lower bound.
 fn mark_completion(
     segments: &mut [Segment],
     completion: (Semaphore, u64),

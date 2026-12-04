@@ -6,6 +6,7 @@ use crate::metal::{
         MultisampleStencilResolveFilter, RenderStages, StoreAction, StoreActionOptions,
         TriangleFillMode, VisibilityResultMode, VisibilityResultType, Winding,
     },
+    binding::ResourceId,
     command_buffer::{
         CommandBuffer,
         render::{PassBoundary, ScissorRect, Viewport},
@@ -125,16 +126,27 @@ impl<B: Backend, C: Compiler> Service<B, C> {
                     texture,
                     index,
                 } = payload.record()?;
-                self.note_bound(connection, commands, texture)?;
-                if texture != 0 {
+                let (id, resource) = if texture == 0 {
+                    (None, ResourceId::NULL)
+                } else {
                     let id = self.object::<TextureId>(connection, texture)?;
                     self.device.note_sampled(id);
-                }
-                let texture = self.texture_id(connection, texture)?;
+                    (Some(id), self.device.texture_resource_id(id)?)
+                };
+                let index = binding(index)?;
+                let surface = id.and_then(|id| self.device.shader_surface_write(commands, id));
                 if stage == TILE_STAGE {
-                    commands.set_tile_texture(texture, binding(index)?)?;
+                    commands.set_tile_texture(resource, index, surface)?;
                 } else {
-                    commands.set_render_texture(render_stage(stage)?, texture, binding(index)?)?;
+                    let declared_write = surface.is_some()
+                        && id.is_some_and(|id| self.device.shader_writable_texture(id));
+                    commands.set_render_texture(
+                        render_stage(stage)?,
+                        resource,
+                        index,
+                        surface,
+                        declared_write,
+                    )?;
                 }
             }
             RenderCode::SetSampler => {

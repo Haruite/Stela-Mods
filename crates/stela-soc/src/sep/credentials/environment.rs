@@ -28,8 +28,8 @@
 //! assigns is not recovered).
 //!
 //! **Model.** Plain stored data, as `setData` keeps it, with the executor's
-//! checks. Hooks, the locker and data providers are outside the model: each
-//! use is named once and refused.
+//! checks. ACM supplies live context-pool statistics. Requests for other
+//! hooks, the locker or other data providers are named once and refused.
 use alloc::{format, string::String, vec::Vec};
 use zeroize::Zeroizing;
 

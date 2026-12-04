@@ -23,9 +23,11 @@
 //!   buffer copied every such plane: 10.4 million texels each on an AMD
 //!   iGPU, whose 256-byte linear rows a 4K video wallpaper's planes miss,
 //!   half of its time while the desktop animated;
-//! - a command buffer that writes a texture (attaches it to a pass, blits
-//!   into it, binds it for shader writes) ends by copying the aligned copy
-//!   back into its rows;
+//! - a render store, blit or shader write through a reported IOSurface
+//!   texture publishes its rows at the end of the encoder. Later encoders
+//!   can load those rows through another texture or its aligned copy.
+//!   Unreported textures still copy their rows back at the end of the
+//!   command buffer;
 //! - a pass that encodes a two-plane extended-range texture's planes, which
 //!   it writes in the rows themselves, copies the rows into the aligned
 //!   copies after it, for the command buffer's later reads; a rendered one
@@ -66,6 +68,7 @@ use crate::metal::{
     command_buffer::CommandBuffer,
     error::{Error, Result},
     hazard::FULL,
+    pass::SurfaceWrite,
     pixel_format::Encoding,
     resource::{self, PlaneLayout, TexturePlan},
     shader::Compiler,
@@ -101,6 +104,13 @@ pub(in crate::metal::device) struct AlignedCopy {
     /// ([`Device::write_aligned_rows`]), which changes no seed: the next
     /// command buffer refreshes it, whether or not it names the texture.
     rows_written: bool,
+}
+
+/// Copy state that can be published after the command buffer submits.
+#[derive(Default)]
+pub(in crate::metal::device) struct AlignedCopyCache {
+    refreshed_cpu_writes: Vec<(u32, usize)>,
+    filled: Vec<(u32, usize, u32)>,
 }
 
 /// When an aligned copy is refreshed from its rows.
@@ -375,7 +385,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// The texture with aligned copies that `id` is or views.
-    fn aligned_root(&self, id: TextureId) -> Option<TextureId> {
+    pub(in crate::metal::device) fn aligned_root(&self, id: TextureId) -> Option<TextureId> {
         let mut root = id;
         loop {
             if self.resources.aligned_copies.contains_key(&root.0) {
@@ -385,35 +395,132 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
     }
 
-    /// Notes that `commands` writes texture `id`, which its end then copies
-    /// back into the rows when it is an aligned copy. An extended-range
-    /// IOSurface texture writes its rows itself.
+    /// A write through an ordinary IOSurface texture and the copies it
+    /// must write back before another encoder uses its rows.
+    pub(in crate::metal::device) fn surface_write(
+        &self,
+        texture: TextureId,
+        root: TextureId,
+        surface: u32,
+    ) -> SurfaceWrite {
+        SurfaceWrite {
+            texture,
+            root,
+            surface,
+            generation: self.surface_generation(surface),
+            copies: self
+                .resources
+                .aligned_copies
+                .get(&root.0)
+                .into_iter()
+                .flatten()
+                .map(|copy| copy.rows)
+                .collect(),
+        }
+    }
+
+    /// Notes a texture write. A reported ordinary IOSurface write is
+    /// published after the blit or when the render or compute encoder ends.
+    /// Other aligned copies are written back after the whole command buffer.
+    /// Extended-range attachments
+    /// already publish their own rows.
     pub fn note_texture_write(&self, commands: &mut CommandBuffer, id: TextureId) {
         if !commands.written.contains(&id) {
             commands.written.push(id);
         }
-        let Some(root) = self.aligned_root(id) else {
-            return;
-        };
+        let aligned = self.aligned_root(id);
+        let root = aligned.unwrap_or(id);
         if self.has_extended_planes(root) {
             return;
         }
-        if !commands.aligned_writes.contains(&root) {
+        if let Some((surface, _)) = commands.texture_surface(id) {
+            if !commands.surface_writes.iter().any(|write| write.texture == id) {
+                commands.surface_writes.push(self.surface_write(id, root, surface));
+            }
+        } else if let Some(root) = aligned
+            && !commands.aligned_writes.contains(&root)
+        {
             commands.aligned_writes.push(root);
         }
     }
 
-    /// Notes a texture bound for shaders: one they may write is written.
-    pub fn note_texture_binding(&self, commands: &mut CommandBuffer, id: TextureId) {
-        let writes = self.resources.textures.get(id.0).is_ok_and(|texture| {
+    pub(crate) fn shader_writable_texture(&self, id: TextureId) -> bool {
+        self.resources.textures.get(id.0).is_ok_and(|texture| {
             texture
                 .descriptor
                 .usage
                 .contains(TextureUsage::SHADER_WRITE)
-        });
-        if writes {
+        })
+    }
+
+    /// Notes a texture bound for shaders: one they may write is written.
+    pub fn note_texture_binding(&self, commands: &mut CommandBuffer, id: TextureId) {
+        if self.shader_writable_texture(id) {
             self.note_texture_write(commands, id);
         }
+    }
+
+    /// Keeps a reported IOSurface's writeback with a shader's texture
+    /// binding. The draw or dispatch publishes it only if the argument is writable.
+    pub(crate) fn shader_surface_write(
+        &self,
+        commands: &mut CommandBuffer,
+        id: TextureId,
+    ) -> Option<SurfaceWrite> {
+        let root = self.aligned_root(id).unwrap_or(id);
+        // A render target can have a storage view without an explicit
+        // SHADER_WRITE usage. Reflection checks whether the shader writes it.
+        if let Some((surface, _)) = commands.texture_surface(id)
+            && !self.has_extended_planes(root)
+            && self
+                .texture_resource_id(id)
+                .is_ok_and(|resource| resource.high_index() != 0)
+        {
+            return Some(self.surface_write(id, root, surface));
+        }
+        self.note_texture_binding(commands, id);
+        None
+    }
+
+    /// Refreshes copies of the same IOSurface between encoders, including
+    /// ordinary formats such as BGRA and mask textures. Copies known from
+    /// earlier commits can be used indirectly, so include them alongside
+    /// the ones named in this command buffer's surface reports.
+    pub(in crate::metal::device) fn refresh_plane_aliases(&self, commands: &mut CommandBuffer) {
+        if self.resources.aligned_copies.is_empty() {
+            return;
+        }
+        commands.refresh_plane_aliases(|surface, writer, surfaces, seeds, deferred| {
+            let reported: Vec<_> = surfaces
+                .iter()
+                .chain(seeds)
+                .filter(|note| note.surface == surface)
+                .filter_map(|note| self.aligned_root(note.texture?))
+                .filter(|&texture| Some(texture) != writer)
+                .collect();
+            let mut refreshes = Vec::new();
+            for (&id, copies) in &self.resources.aligned_copies {
+                let texture = TextureId(id);
+                // An unreported write may still live only in its copy
+                // until the command buffer ends.
+                if Some(texture) == writer || deferred.contains(&texture) {
+                    continue;
+                }
+                let named = reported.contains(&texture);
+                refreshes.extend(
+                    copies
+                        .iter()
+                        .filter(|copy| {
+                            named
+                                || matches!(copy.refresh, Refresh::Changed {
+                                    surface: Some(known), ..
+                                } if known == surface)
+                        })
+                        .map(|copy| copy.rows.refresh()),
+                );
+            }
+            refreshes
+        });
     }
 
     /// The copies a command buffer begins with, and those it ends with; each
@@ -442,7 +549,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         surfaces: &[SurfaceNote],
         seeds: &[SurfaceNote],
         writes: &[TextureId],
-    ) -> (Vec<Command>, Vec<Command>) {
+    ) -> (Vec<Command>, Vec<Command>, Option<AlignedCopyCache>) {
+        let mut cache = AlignedCopyCache::default();
         let used: Vec<(TextureId, SurfaceNote)> = surfaces
             .iter()
             .chain(seeds)
@@ -467,9 +575,14 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         let mut lead: Vec<Command> = Vec::new();
-        for copy in self.resources.aligned_copies.values_mut().flatten() {
-            if copy.refresh == Refresh::Always || core::mem::take(&mut copy.rows_written) {
-                lead.push(copy.rows.refresh());
+        for (&texture, copies) in &self.resources.aligned_copies {
+            for (plane, copy) in copies.iter().enumerate() {
+                if copy.refresh == Refresh::Always || copy.rows_written {
+                    lead.push(copy.rows.refresh());
+                }
+                if copy.rows_written {
+                    cache.refreshed_cpu_writes.push((texture, plane));
+                }
             }
         }
         // A device copy no command buffer filled yet, of a texture this one
@@ -495,11 +608,12 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             let Some(copies) = self.resources.aligned_copies.get_mut(&root.0) else {
                 continue;
             };
-            for copy in copies {
+            for (plane, copy) in copies.iter_mut().enumerate() {
                 if let Refresh::Changed { surface, filled } = &mut copy.refresh {
                     *surface = Some(note.surface);
                     if *filled != Some(note.seed) {
-                        *filled = Some(note.seed);
+                        *filled = None;
+                        cache.filled.push((root.0, plane, note.seed));
                         // Unless refreshed above for the CPU's writes.
                         if !lead.contains(&copy.rows.refresh()) {
                             lead.push(copy.rows.refresh());
@@ -542,7 +656,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         let mut refreshes = Vec::new();
         for (texture, copies) in &mut self.resources.aligned_copies {
-            for copy in copies {
+            for (plane, copy) in copies.iter_mut().enumerate() {
                 let Refresh::Changed {
                     surface: Some(surface),
                     filled,
@@ -559,7 +673,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 if sole.map(|sole| sole.0) != Some(*texture) {
                     refreshes.push(copy.rows.refresh());
                 }
-                *filled = Some(seed);
+                *filled = None;
+                cache.filled.push((*texture, plane, seed));
             }
         }
         if !refreshes.is_empty() {
@@ -573,7 +688,24 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 commands.push(Command::Barrier(FULL));
             }
         }
-        (lead, tail)
+        let cache =
+            (!cache.refreshed_cpu_writes.is_empty() || !cache.filled.is_empty()).then_some(cache);
+        (lead, tail, cache)
+    }
+
+    /// Updates the cache only when subsequent work on the hardware queue
+    /// will run after both the leading and trailing copies.
+    pub(in crate::metal::device) fn publish_aligned_copy_cache(&mut self, cache: AlignedCopyCache) {
+        let copies = &mut self.resources.aligned_copies;
+        for (texture, plane) in cache.refreshed_cpu_writes {
+            copies.get_mut(&texture).expect("the recorded copies")[plane].rows_written = false;
+        }
+        for (texture, plane, seed) in cache.filled {
+            let copy = &mut copies.get_mut(&texture).expect("the recorded copies")[plane];
+            if let Refresh::Changed { filled, .. } = &mut copy.refresh {
+                *filled = Some(seed);
+            }
+        }
     }
 
     /// Whether texture `root`'s aligned copies hold its rows once a command

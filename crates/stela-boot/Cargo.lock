@@ -1338,6 +1338,7 @@ dependencies = [
 name = "stela-soc"
 version = "0.5.0"
 dependencies = [
+ "aes-gcm",
  "hex",
  "hmac",
  "p256",

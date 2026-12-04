@@ -13,9 +13,11 @@ use super::{
     binding::{
         ArgumentTable, BufferBinding, PassImageblock, PassSamples, PushConstants, ResourceId,
     },
+    device::{SurfaceNote, TextureId},
     error::{Error, Result, ensure},
     hazard::{FULL, Hazards, Use},
     indirect::{IndirectCommandBuffer, IndirectCommandBufferId, IndirectPipeline, RecordLayout},
+    pass::SurfaceWrite,
     pipeline::{ComputePipelinePlan, MAX_COLOR_ATTACHMENTS, RenderPipelinePlan},
     shader::{Interface, Specialization, Stage},
     sparse::Mapping,
@@ -533,6 +535,15 @@ impl Bindings {
         Ok(())
     }
 
+    fn texture_id(&self, stage: Stage, index: u32) -> ResourceId {
+        self.tables[Slot::from(stage).index()]
+            .slots
+            .textures
+            .get(index as usize)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// The textures of the pass's color attachments, for `[[color(n)]]`,
     /// its samples and its imageblock data.
     fn set_pass(
@@ -699,10 +710,28 @@ fn merge_unwaited(segments: Vec<Segment>) -> Vec<Segment> {
     merged
 }
 
+/// A buffer alias of an IOSurface, named by the guest before replay.
+#[derive(Clone, Copy, Debug)]
+struct SurfaceBuffer {
+    buffer: Buffer,
+    surface: u32,
+    generation: u64,
+}
+
+/// Where a GPU write to the IOSurface's rows becomes available.
+#[derive(Debug)]
+struct PlaneStore {
+    surface: u32,
+    writer: Option<TextureId>,
+    segment: usize,
+    after: usize,
+}
+
 /// The command stream of a command buffer, independent of encoder state.
 #[derive(Debug)]
 struct Recorder {
     segments: Vec<Segment>,
+    plane_stores: Vec<PlaneStore>,
     hazards: Hazards,
     uploads: UploadArena,
     query_pools: Vec<(QueryType, QueryPool)>,
@@ -715,6 +744,7 @@ impl Recorder {
     fn new() -> Self {
         let mut recorder = Self {
             segments: Vec::new(),
+            plane_stores: Vec::new(),
             hazards: Hazards::default(),
             uploads: UploadArena::default(),
             query_pools: Vec::new(),
@@ -746,6 +776,17 @@ impl Recorder {
 
     fn push(&mut self, command: Command) {
         self.commands().push(command);
+    }
+
+    fn note_plane_store(&mut self, surface: u32, writer: Option<TextureId>) {
+        let segment = self.segments.len() - 1;
+        let after = self.segments[segment].commands.len();
+        self.plane_stores.push(PlaneStore {
+            surface,
+            writer,
+            segment,
+            after,
+        });
     }
 
     /// Orders `next` after the pending work it depends on.
@@ -793,11 +834,17 @@ pub struct CommandBuffer {
     /// The textures with aligned copies it writes, which its end copies
     /// back into their rows.
     pub(crate) aligned_writes: Vec<super::device::TextureId>,
+    /// Ordinary IOSurface textures the active encoder may write.
+    pub(crate) surface_writes: Vec<SurfaceWrite>,
     /// Every texture it writes: an attachment, a blit destination, one
     /// shaders may write.
     pub(crate) written: Vec<super::device::TextureId>,
     /// The IOSurface objects it uses, as the guest reported them.
     pub(crate) surfaces: Vec<super::device::SurfaceNote>,
+    /// The buffers over those surfaces, for writes that bypass textures.
+    surface_buffers: Vec<SurfaceBuffer>,
+    /// Surface buffers written by compute work since the last synchronization.
+    surface_buffer_writes: Vec<Buffer>,
     /// The IOSurface objects kept in device memory it does not use whose
     /// surface's seed changed since the guest last reported them.
     pub(crate) seeds: Vec<super::device::SurfaceNote>,
@@ -814,9 +861,102 @@ impl CommandBuffer {
             workload: Workload::default(),
             planes: Default::default(),
             aligned_writes: Vec::new(),
+            surface_writes: Vec::new(),
             written: Vec::new(),
             surfaces: Vec::new(),
+            surface_buffers: Vec::new(),
+            surface_buffer_writes: Vec::new(),
             seeds: Vec::new(),
+        }
+    }
+
+    pub(crate) fn note_surface_buffer(&mut self, buffer: Buffer, surface: u32, generation: u64) {
+        self.surface_buffers.push(SurfaceBuffer {
+            buffer,
+            surface,
+            generation,
+        });
+    }
+
+    /// A write into the surface's actual rows makes every texture copy
+    /// stale, even when the destination has no texture handle of its own.
+    fn store_surface_buffer(&mut self, buffer: Buffer) {
+        let Some(note) = self.surface_buffers.iter().find(|note| note.buffer == buffer) else {
+            return;
+        };
+        self.planes.store_via(note.surface, note.generation, None);
+        self.recorder.note_plane_store(note.surface, None);
+    }
+
+    /// The IOSurface and CPU seed reported for this texture.
+    pub(crate) fn texture_surface(&self, texture: TextureId) -> Option<(u32, u32)> {
+        self.surfaces
+            .iter()
+            .find(|note| note.texture == Some(texture))
+            .map(|note| (note.surface, note.seed))
+    }
+
+    /// Makes one encoder's ordinary IOSurface write visible to later
+    /// encoders and invalidates any working image of its old planes.
+    fn store_surface_rows(&mut self, write: &SurfaceWrite) {
+        if !write.copies.is_empty() {
+            self.recorder.access(blit::TRANSFER);
+            for copy in &write.copies {
+                self.recorder.push(copy.write_back());
+            }
+            self.aligned_writes.retain(|&texture| texture != write.root);
+        }
+        if !self.written.contains(&write.texture) {
+            self.written.push(write.texture);
+        }
+        self.planes
+            .store_via(write.surface, write.generation, Some(write.root));
+        self.recorder.note_plane_store(write.surface, Some(write.root));
+    }
+
+    /// Refreshes aliases after a write to the rows, before a later
+    /// command can read them. Each store's position is in the unmerged
+    /// segments; insert in reverse so pending positions stay valid.
+    pub(super) fn refresh_plane_aliases(
+        &mut self,
+        mut copies: impl FnMut(
+            u32,
+            Option<TextureId>,
+            &[SurfaceNote],
+            &[SurfaceNote],
+            &[TextureId],
+        ) -> Vec<Command>,
+    ) {
+        if self.recorder.plane_stores.is_empty() {
+            return;
+        }
+        let last = self
+            .recorder
+            .segments
+            .iter()
+            .enumerate()
+            .rfind(|(_, segment)| segment.commands.len() > 1)
+            .map(|(index, segment)| (index, segment.commands.len()));
+        for store in self.recorder.plane_stores.drain(..).rev() {
+            // The existing command-buffer tail refreshes the final store.
+            if last.is_none_or(|end| (store.segment, store.after) >= end) {
+                continue;
+            }
+            let refreshes = copies(
+                store.surface,
+                store.writer,
+                &self.surfaces,
+                &self.seeds,
+                &self.aligned_writes,
+            );
+            if !refreshes.is_empty() {
+                self.planes.counts.alias_refreshes += refreshes.len() as u64;
+                let barrier = || core::iter::once(Command::Barrier(FULL));
+                self.recorder.segments[store.segment].commands.splice(
+                    store.after..store.after,
+                    barrier().chain(refreshes).chain(barrier()),
+                );
+            }
         }
     }
 
@@ -883,8 +1023,24 @@ impl CommandBuffer {
             }
             Encoder::Compute(_) | Encoder::Blit | Encoder::ResourceState => Ok(()),
         }?;
+        self.flush_surface_writes();
         self.bindings.reset();
         Ok(())
+    }
+
+    /// Publishes IOSurface writes at a point that orders the producing work
+    /// before later reads through other views of the same storage.
+    pub(crate) fn flush_surface_writes(&mut self) {
+        let mut writes = core::mem::take(&mut self.surface_writes);
+        for write in writes.drain(..) {
+            self.store_surface_rows(&write);
+        }
+        self.surface_writes = writes;
+        let mut buffers = core::mem::take(&mut self.surface_buffer_writes);
+        for buffer in buffers.drain(..) {
+            self.store_surface_buffer(buffer);
+        }
+        self.surface_buffer_writes = buffers;
     }
 
     /// `encodeSignalEvent:value:`: work encoded so far signals the event.

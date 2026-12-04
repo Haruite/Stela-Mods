@@ -397,6 +397,15 @@ pub fn select(host: &dyn Host) -> Result<Toolset, Problems> {
         (Some(clangxx), Some(linker), Some(archiver), Some(symbols), Some(libclang))
             if problems.is_empty() =>
         {
+            let libclang = host.canonical(&libclang);
+            // clang-sys cannot glob for libclang using a verbatim drive path.
+            #[cfg(windows)]
+            let libclang = libclang
+                .to_str()
+                .and_then(|path| path.strip_prefix(r"\\?\"))
+                .filter(|path| path.as_bytes().get(1) == Some(&b':'))
+                .map(PathBuf::from)
+                .unwrap_or(libclang);
             Ok(Toolset {
                 version,
                 // Both drivers run by the names they were found under: a
@@ -409,7 +418,7 @@ pub fn select(host: &dyn Host) -> Result<Toolset, Problems> {
                 linker,
                 archiver,
                 symbols,
-                libclang: host.canonical(&libclang),
+                libclang,
             })
         }
         _ => Err(Problems(problems)),

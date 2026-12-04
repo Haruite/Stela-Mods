@@ -452,7 +452,8 @@ fn two_plane_frames(plan: &mut Plan, library: &str) {
 /// by the texture's own kernel, by a second texture over the surface that
 /// only samples it, by another process's texture, then only through an
 /// argument buffer and a residency set after the CPU writes the first
-/// point, and again after a third texture draws a rectangle.
+/// point, and in the same and a later buffer after a third texture draws
+/// a rectangle.
 fn xr10_readers(plan: &mut Plan, library: &str) {
     let points: [[u32; 2]; 5] = [[0, 0], [10, 10], [319, 255], [44, 44], [200, 100]];
     let code = |v: f64| (v * 510.0 + 384.0).round() as u32;
@@ -495,7 +496,7 @@ fn xr10_readers(plan: &mut Plan, library: &str) {
         .iter()
         .flat_map(|&stage| stages[stage].iter().flat_map(|&(c, a)| [word(c), a]))
         .collect();
-    let probes: Vec<f64> = [1, 1, 1, 2, 3]
+    let probes: Vec<f64> = [1, 1, 1, 2, 3, 3]
         .iter()
         .flat_map(|&stage| {
             stages[stage].iter().flat_map(|&(c, a)| {

@@ -35,7 +35,7 @@ use super::{
     command_buffer::Segment,
     error::{Error, Result, ensure},
     vulkan::{
-        SampleCounts,
+        DriverId, SampleCounts,
         backend::{
             Backend, BufferAllocation, Descriptor, HeapUse, IdleStep, MemoryBlocks, Object,
             Outside, PreparedImport, Requirements, requirements,
@@ -375,16 +375,33 @@ fn own(dedicated: &vk::MemoryDedicatedRequirements<'_>) -> bool {
         || dedicated.requires_dedicated_allocation == vk::TRUE
 }
 
-/// The requirements of `image`, and whether the driver requires or prefers
-/// memory of its own for it (`VkMemoryDedicatedRequirements`).
-fn image_requirements(device: &ash::Device, image: vk::Image) -> (vk::MemoryRequirements, bool) {
+/// NVK advertises compression on internal images as a dedication preference.
+/// Its compressed dedicated allocations of at least 2 MiB use large pages,
+/// whose addresses can fault when reused. Skip this optional path while
+/// still honoring required dedicated allocations, such as shared images.
+fn allow_dedicated_image_memory(
+    driver: DriverId,
+    size: u64,
+    hints: &vk::MemoryDedicatedRequirements<'_>,
+) -> bool {
+    const NVK_LARGE_PAGE_BYTES: u64 = 2 << 20;
+    hints.requires_dedicated_allocation == vk::TRUE
+        || driver != DriverId::MesaNvk
+        || hints.prefers_dedicated_allocation != vk::TRUE
+        || size < NVK_LARGE_PAGE_BYTES
+}
+
+/// The memory requirements of `image` and the driver's dedication hints.
+fn image_requirements(
+    device: &ash::Device,
+    image: vk::Image,
+) -> (vk::MemoryRequirements, vk::MemoryDedicatedRequirements<'static>) {
     let info = vk::ImageMemoryRequirementsInfo2::default().image(image);
     let mut dedicated = vk::MemoryDedicatedRequirements::default();
     let mut requirements = vk::MemoryRequirements2::default().push_next(&mut dedicated);
     // SAFETY: the image is live and the chain outlives the call.
     unsafe { device.get_image_memory_requirements2(&info, &mut requirements) };
-    let needs = requirements.memory_requirements;
-    (needs, own(&dedicated))
+    (requirements.memory_requirements, dedicated)
 }
 
 #[derive(Debug)]
@@ -1132,6 +1149,7 @@ impl NativeBackend {
         request: MemoryRequest,
         requirements: vk::MemoryRequirements,
         resource: Resource,
+        dedicated: bool,
     ) -> bool {
         if !self.deferral.deferring() {
             return false;
@@ -1163,6 +1181,7 @@ impl NativeBackend {
                     .map(|candidate| candidate.memory_type)
                     .collect(),
                 request.mapped,
+                dedicated,
             ),
             blocks::Growth::Block(candidate) => {
                 if self
@@ -1192,6 +1211,9 @@ impl NativeBackend {
         started: u64,
     ) -> Result<(Image, Memory, u64)> {
         let image = made.image;
+        if made.dedicated {
+            self.image_dedicated.insert(raw(made.memory));
+        }
         if let Some(pointer) = made.pointer {
             let mapping = memory::mapping(
                 &self.snapshot.memory.types,
@@ -1718,12 +1740,8 @@ impl NativeBackend {
         unsafe { self.device.invalidate_mapped_memory_ranges(&[range]) }.map_err(failure)
     }
 
-    /// [`image_requirements`] of `image`.
-    fn image_needs(&self, image: vk::Image) -> (vk::MemoryRequirements, bool) {
-        image_requirements(&self.device, image)
-    }
-
-    /// As [`Self::image_needs`], of a buffer.
+    /// The memory requirements of a buffer and whether the driver asks for
+    /// a dedicated allocation.
     fn buffer_needs(&self, buffer: vk::Buffer) -> (vk::MemoryRequirements, bool) {
         let info = vk::BufferMemoryRequirementsInfo2::default().buffer(buffer);
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
@@ -2802,7 +2820,9 @@ impl Backend for NativeBackend {
             // SAFETY: the create info and its chain outlive the call.
             unsafe { self.device.create_image(create, None) }.map_err(failure)
         })?;
-        let (needs, own) = self.image_needs(image);
+        let (needs, hints) = image_requirements(&self.device, image);
+        let allow_dedicated =
+            allow_dedicated_image_memory(self.snapshot.identity.driver_id, needs.size, &hints);
         let tiling = match info.tiling {
             super::vulkan::ImageTiling::Optimal => Tiling::Optimal,
             _ => Tiling::Linear,
@@ -2810,17 +2830,18 @@ impl Backend for NativeBackend {
         let resource = Resource {
             tiling,
             alignment: 1,
-            own,
+            own: allow_dedicated && own(&hints),
         };
-        if self.defer_image_memory(key, info, request, needs, resource) {
+        if self.defer_image_memory(key, info, request, needs, resource, allow_dedicated) {
             // SAFETY: nothing uses the new image; the job makes its own.
             unsafe { self.device.destroy_image(image, None) };
             return Err(super::compiler::DEFERRED);
         }
-        let dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let dedicated =
+            allow_dedicated.then(|| vk::MemoryDedicatedAllocateInfo::default().image(image));
         let created = (self.ticks)();
         let (memory, device_memory, offset, _) =
-            match self.allocate_resource(needs, resource, request, Some(dedicated)) {
+            match self.allocate_resource(needs, resource, request, dedicated) {
                 Ok(allocated) => allocated,
                 Err(error) => {
                     // SAFETY: nothing uses the new image.
@@ -2829,11 +2850,7 @@ impl Backend for NativeBackend {
                 }
             };
         let allocated = (self.ticks)();
-        if self
-            .memories
-            .resolve(memory)
-            .is_some_and(|r| r.size.is_none())
-        {
+        if allow_dedicated && self.whole_memory(memory) {
             self.image_dedicated.insert(raw(device_memory));
         }
         // SAFETY: the memory, or the place at `offset` in it, was allocated

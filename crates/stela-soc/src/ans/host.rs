@@ -370,7 +370,7 @@ impl HostDisk {
             .is_some_and(|zeroes| zeroes.unmap)
     }
 
-    #[cfg(test)]
+    /// Read directly while constructing the controller, before I/O is queued.
     pub(super) fn read(&mut self, address: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
         self.device.read(address, buffer)
     }

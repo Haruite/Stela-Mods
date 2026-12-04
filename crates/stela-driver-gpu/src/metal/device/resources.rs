@@ -2153,13 +2153,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         {
             return None;
         }
-        // Not while a command buffer that may name it is in flight, held
-        // ones included.
-        let Some(index) =
-            self.resources.recycled.iter().position(|entry| {
-                entry.texture.descriptor == *descriptor && self.frees(&entry.ready)
-            })
-        else {
+        // Clearing the image for reuse must also wait for submissions with
+        // implicit references, just like destroying its mapping would.
+        let Some(index) = self.resources.recycled.iter().position(|entry| {
+            entry.texture.descriptor == *descriptor && !self.queue.reaches_memory(&entry.ready)
+        }) else {
             self.resources.recycle_misses += 1;
             return None;
         };
@@ -2360,19 +2358,39 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // Shaders select the bicubic level from the sample's LOD alone.
             self.unsupported("bicubic sampling of mip levels outside the sampler's LOD clamps");
         }
-        let float = self.backend.create_sampler(&plan.float)?;
-        let mut samplers = alloc::vec![float];
-        let float_index = self.descriptor(Descriptor::Sampler(float))?;
-        let integer_index = match plan.integer {
-            Some(info) => {
-                let integer = self.backend.create_sampler(&info)?;
-                samplers.push(integer);
-                self.descriptor(Descriptor::Sampler(integer))?
+        let mut samplers = Vec::new();
+        let created = (|| {
+            let infos = core::iter::once(plan.float)
+                .chain(plan.xr_border.map(|(info, _)| info))
+                .chain(plan.integer);
+            for info in infos {
+                samplers.push(self.backend.create_sampler(&info)?);
             }
-            None => float_index,
+            self.descriptors
+                .allocate_run(HeapArray::Samplers, samplers.len() as u32)
+        })();
+        let float_index = match created {
+            Ok(index) => index,
+            Err(error) => {
+                for sampler in samplers {
+                    self.backend.destroy(Object::Sampler(sampler));
+                }
+                return Err(error);
+            }
         };
+        for (index, &sampler) in (float_index..).zip(&samplers) {
+            self.backend
+                .write_descriptor(index, Descriptor::Sampler(sampler));
+        }
+        let integer_index = if plan.integer.is_some() {
+            float_index + samplers.len() as u32 - 1
+        } else {
+            float_index
+        };
+        let xr_flags = plan.xr_border.map_or(0, |(_, flags)| flags);
+        let flags = sampler_flags(descriptor) | (xr_flags << ResourceId::SAMPLER_XR_BORDER_SHIFT);
         Ok((
-            ResourceId::sampler(float_index, integer_index, sampler_flags(descriptor)),
+            ResourceId::sampler(float_index, integer_index, flags),
             samplers,
         ))
     }
@@ -2451,15 +2469,8 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     fn free_sampler(&mut self, sampler: SamplerObject) {
         let ids = core::iter::once(sampler.id).chain(sampler.clamped.iter().map(|&(_, _, id)| id));
         for id in ids.collect::<Vec<_>>() {
-            let low = ResourceId::new(id.low(), super::super::binding::NULL_DESCRIPTOR);
-            self.release_id(low, [HeapArray::Samplers; 2], 1);
-            if id.sampler_integer() != id.low() {
-                self.release_id(
-                    ResourceId::new(id.sampler_integer(), super::super::binding::NULL_DESCRIPTOR),
-                    [HeapArray::Samplers; 2],
-                    1,
-                );
-            }
+            let low = ResourceId::new(id.low(), NULL_DESCRIPTOR);
+            self.release_id(low, [HeapArray::Samplers; 2], id.sampler_count());
         }
         for sampler in sampler.samplers {
             self.defer(Object::Sampler(sampler));

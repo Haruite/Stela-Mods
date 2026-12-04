@@ -117,6 +117,21 @@ typedef nir_def *(*stela_air_sampler_query)(nir_builder *b,
                                             const struct stela_air_sampler *sampler,
                                             nir_def *id, void *data);
 
+/* The float sampler with the opposite border color for an XR texture's
+ * color plane. Returns NULL when the sampler cannot reach a border. */
+typedef nir_deref_instr *(*stela_air_bind_xr_border)(nir_builder *b,
+                                                    const struct stela_air_sampler *sampler,
+                                                    nir_def *id, nir_def **flags, void *data);
+
+enum stela_air_xr_border {
+   STELA_AIR_XR_BORDER_TRANSPARENT_BLACK = 1,
+   STELA_AIR_XR_BORDER_OPAQUE_BLACK = 2,
+   STELA_AIR_XR_BORDER_WHITE = 3,
+   STELA_AIR_XR_BORDER_COLOR = 3,
+   STELA_AIR_XR_BORDER_MIN = 4,
+   STELA_AIR_XR_BORDER_MAX = 8,
+};
+
 /* How a float texture's texels filter bicubically: as they are, clamped to
  * a normalized format's range, or (32-bit float channels) not at all, the
  * texel a nearest filter takes in place of the bicubic one. */
@@ -507,6 +522,7 @@ struct stela_air_options {
     * the first's; consulted where dynamic_planes says textures may have
     * two. */
    stela_air_texture_query texture_planes;
+   stela_air_bind_xr_border bind_xr_border;
    bool dynamic_planes;
    /* Samplers of argument values may filter bicubically or take pixel
     * coordinates: their samples read the sampler's filter bits, which a

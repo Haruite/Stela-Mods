@@ -73,13 +73,24 @@ fn ask_version(
     version: u8,
     input: &[u8],
 ) -> (u32, Vec<u8>) {
+    ask_at(credentials, entropy, command, version, input, 0)
+}
+
+fn ask_at(
+    credentials: &mut Credentials,
+    entropy: &mut dyn Entropy,
+    command: u8,
+    version: u8,
+    input: &[u8],
+    now: u64,
+) -> (u32, Vec<u8>) {
     let bytes = command_bytes(command, 0, version, input);
     let sent = frame(PAYLOAD, bytes.len());
     let mut buffers = Buffers {
         input: bytes,
         output: Vec::new(),
     };
-    let answer = request(sent, &mut buffers, credentials, entropy).unwrap();
+    let answer = request_at(sent, &mut buffers, credentials, entropy, now).unwrap();
     assert_eq!(answer.tag, PAYLOAD);
     assert_eq!(
         usize::from(u16::from_le_bytes([answer.opcode, answer.parameter])),
@@ -113,6 +124,7 @@ fn refused(credentials: &mut Credentials, command: u8, input: &[u8]) -> Refusal 
 const BAD_PARAMETER: u32 = -3i32 as u32;
 const NO_CONTEXT: u32 = -2i32 as u32;
 const NOT_EXTERNALIZED: u32 = -1i32 as u32;
+const ACCESS_DENIED: u32 = -1i32 as u32;
 const POOL_FULL: u32 = -31i32 as u32;
 
 /// Create a context for UID 501 with command 36: (handle, tracking).
@@ -247,18 +259,60 @@ fn the_engines_initial_variables_read_as_it_sets_them() {
         ask(&mut credentials, &mut counter(), 25, &[7, 0]),
         (-5i32 as u32, Vec::new())
     );
-    // Variables answered by data providers (69, the context pool's
-    // statistics; 75, resource usage) are named once each.
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
-    refused(&mut credentials, 25, &69u32.to_le_bytes());
+    // The resource usage provider is refused and named once.
+    refused(&mut credentials, 25, &75u32.to_le_bytes());
     refused(&mut credentials, 25, &75u32.to_le_bytes());
     let notes: Vec<_> = credentials.diagnostics().collect();
     assert_eq!(
         notes,
-        [
-            "SEP credential manager: environment variable 69 needs its data provider, which is not modeled",
-            "SEP credential manager: environment variable 75 needs its data provider, which is not modeled",
-        ]
+        ["SEP credential manager: environment variable 75 needs its data provider, which is not modeled"]
+    );
+}
+
+#[test]
+fn context_pool_info_reports_limits_live_counts_and_creation_ages() {
+    use crate::counter::FREQUENCY_HZ;
+
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let variable = 69u32.to_le_bytes();
+    let now = 61 * FREQUENCY_HZ;
+    let encode = |words: [u16; 13]| {
+        words.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 25, &variable),
+        (0, encode([256, 192, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+    );
+    let (status, oldest) = ask_at(&mut credentials, &mut entropy, 1, 2, &[0; 4], 0);
+    assert_eq!(status, 0);
+    let (status, _) = ask_at(
+        &mut credentials,
+        &mut entropy,
+        52,
+        2,
+        &[0; 4],
+        FREQUENCY_HZ,
+    );
+    assert_eq!(status, 0);
+    assert_eq!(
+        ask_at(&mut credentials, &mut entropy, 25, 2, &variable, now),
+        (0, encode([256, 192, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1]))
+    );
+    assert_eq!(
+        ask_at(&mut credentials, &mut entropy, 2, 2, &oldest[..16], now),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask_at(&mut credentials, &mut entropy, 25, 2, &variable, now),
+        (0, encode([256, 192, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]))
+    );
+
+    let mut write = variable.to_vec();
+    write.extend_from_slice(&[0; 26]);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 24, &write),
+        (ACCESS_DENIED, Vec::new())
     );
 }
 
@@ -509,6 +563,109 @@ fn biometric_policies_are_never_satisfied_without_biometry() {
 }
 
 #[test]
+fn unavailable_watch_policies_return_unsatisfied_requirements() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let watch: Vec<u8> = [15u32, 1, 1, 0]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let mut watch_reply = 0u32.to_le_bytes().to_vec();
+    watch_reply.extend_from_slice(&watch);
+
+    for (version, size) in [(1, 0x9cu32), (2, 0xdd)] {
+        let mut either: Vec<u8> = [0u32, 7, 1, 1, 0x58, 1, 2, 3, 1, 1, size]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        either.resize(either.len() + size as usize, 0);
+        either.extend_from_slice(&watch);
+
+        for preflight in [true, false] {
+            if !preflight {
+                credentials.passcode_validated(&handle).unwrap();
+            }
+            for (name, reply) in [
+                (&b"DeviceOwnerAuthenticationWithWatch"[..], &watch_reply),
+                (b"DeviceOwnerAuthenticationWithBiometricsOrWatch", &either),
+            ] {
+                assert_eq!(
+                    ask_version(
+                        &mut credentials,
+                        &mut entropy,
+                        3,
+                        version,
+                        &verify_policy(&handle, name, preflight),
+                    ),
+                    (0, reply.clone())
+                );
+            }
+        }
+    }
+    assert!(credentials.diagnostics().next().is_none());
+}
+
+#[test]
+fn boolean_acl_checks_answer_the_operation_without_validating_a_password() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let request = |constraint: &[u8], operation: Option<&[u8]>| {
+        let mut input = handle.to_vec();
+        input.extend_from_slice(&(constraint.len() as u32).to_le_bytes());
+        input.extend_from_slice(constraint);
+        if let Some(operation) = operation {
+            input.extend_from_slice(&(operation.len() as u32).to_le_bytes());
+            input.extend_from_slice(operation);
+        }
+        input.push(1); // preflight
+        input.extend_from_slice(&0u32.to_le_bytes()); // maximum global credential age
+        input.extend_from_slice(&0u32.to_le_bytes()); // parameters
+        input
+    };
+
+    for (command, operation) in [(11, None), (32, Some(b"od".as_slice()))] {
+        for (value, result, kind, state) in [(0, 0u32, 10, 1), (0xff, 1, 9, 2)] {
+            let input = request(&[1, 1, value], operation);
+            let expected = [result, kind, state, 1, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert_eq!(
+                ask(&mut credentials, &mut entropy, command, &input),
+                (0, expected)
+            );
+        }
+    }
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            3,
+            &verify_policy(&handle, b"DeviceOwnerAuthentication", false),
+        ),
+        (0, device_owner_reply(1, 0xdd))
+    );
+
+    let input = request(&[1, 1, 0xff], Some(b"od"));
+    assert_eq!(input.len(), 38);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 32, &input[..26]),
+        (BAD_PARAMETER, Vec::new())
+    );
+    let mut unknown = input;
+    unknown[..HANDLE_BYTES].fill(9);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 32, &unknown),
+        (NO_CONTEXT, Vec::new())
+    );
+
+    let dictionary = request(&[0x31, 0], Some(b"od"));
+    refused(&mut credentials, 32, &dictionary);
+}
+
+#[test]
 fn the_supported_version_is_two_for_exactly_one_byte() {
     let mut credentials = Credentials::default();
     assert_eq!(
@@ -610,6 +767,343 @@ fn a_handle_exists_only_once_externalized_and_until_deleted() {
             (BAD_PARAMETER, Vec::new())
         );
     }
+}
+
+pub(crate) fn read_context_data(handle: &Handle, kind: u32, size_only: bool) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    input.extend_from_slice(&kind.to_le_bytes());
+    input.push(size_only.into());
+    input.extend_from_slice(&0u32.to_le_bytes());
+    input
+}
+
+pub(crate) fn write_context_data(handle: &Handle, kind: u32, bytes: &[u8]) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    input.extend_from_slice(&kind.to_le_bytes());
+    input.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    input.extend_from_slice(bytes);
+    input.extend_from_slice(&0u32.to_le_bytes());
+    input
+}
+
+#[test]
+fn session_data_round_trips_with_the_guest_wire_sizes_and_does_not_validate_a_passcode() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (first, _) = create(&mut credentials, &mut entropy);
+    let (second, _) = create(&mut credentials, &mut entropy);
+    // The 26B123 LocalAuthenticationCore's LACSecureStorage maps the
+    // context storage key 0x1a to ACM data type 11.
+    let kind = 11;
+    let read = read_context_data(&first, kind, false);
+    let write = write_context_data(&first, kind, b"test data");
+    assert_eq!((read.len(), write.len()), (25, 37));
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 40, &write),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read),
+        (0, b"test data".to_vec())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &read_context_data(&first, kind, true)
+        ),
+        (0, 9u32.to_le_bytes().to_vec()),
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &read_context_data(&second, kind, false)
+        ),
+        (0, Vec::new()),
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            3,
+            &verify_policy(&first, b"DeviceOwnerAuthentication", false)
+        ),
+        (0, device_owner_reply(1, 0xdd)),
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 2, &first),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read),
+        (NO_CONTEXT, Vec::new())
+    );
+}
+
+fn with_transport_v2(mut input: Vec<u8>) -> Vec<u8> {
+    input.truncate(input.len() - 4);
+    input.extend_from_slice(&1u32.to_le_bytes());
+    input.extend_from_slice(&14u32.to_le_bytes());
+    input.extend_from_slice(&1u32.to_le_bytes());
+    input.push(2);
+    input
+}
+
+#[test]
+fn encrypted_passphrase_storage_is_scoped_and_does_not_approve_authentication() {
+    use context_data::{PASSPHRASE_SLOT, TRANSPORT_SEED};
+
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (first, _) = create(&mut credentials, &mut entropy);
+    let (second, _) = create(&mut credentials, &mut entropy);
+
+    let get_seed = read_context_data(&first, TRANSPORT_SEED, false);
+    let (status, seed) = ask(&mut credentials, &mut entropy, 41, &get_seed);
+    assert_eq!(status, 0);
+    assert_eq!(seed.len(), 32);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &get_seed),
+        (0, seed.clone())
+    );
+    let other_seed = read_context_data(&second, TRANSPORT_SEED, false);
+    assert_ne!(ask(&mut credentials, &mut entropy, 41, &other_seed).1, seed);
+    let set_seed = write_context_data(&first, TRANSPORT_SEED, &seed);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 40, &set_seed).0,
+        ACCESS_DENIED
+    );
+
+    // These envelopes were generated independently with OpenSSL-backed HKDF
+    // and AES-GCM, using only the test handle, seed, nonce and fixture data.
+    let envelope = hex::decode(concat!(
+        "02808182838485868788898a8b8c8d8e8f73bc7ed094dc824a28af7bc0cc2bf048",
+        "8c6a98af9bd3766097326c68d4fc99ee98"
+    ))
+    .unwrap();
+    let write =
+        |handle, bytes| with_transport_v2(write_context_data(handle, PASSPHRASE_SLOT, bytes));
+    let read = |handle, size_only| {
+        with_transport_v2(read_context_data(handle, PASSPHRASE_SLOT, size_only))
+    };
+
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            40,
+            &write(&second, &envelope)
+        ),
+        (ACCESS_DENIED, Vec::new())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            40,
+            &write(&first, &envelope)
+        ),
+        (0, Vec::new())
+    );
+    let mut changed = envelope.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 40, &write(&first, &changed)),
+        (ACCESS_DENIED, Vec::new())
+    );
+    let plaintext_read = read_context_data(&first, PASSPHRASE_SLOT, false);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &plaintext_read),
+        (ACCESS_DENIED, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read(&first, true)),
+        (0, (envelope.len() as u32).to_le_bytes().to_vec())
+    );
+    let expected_read = hex::decode(concat!(
+        "026162636465666768696a6b6c6d6e6f702536e9e2ddd503b7263e430b5b15ad4",
+        "573f9cadfd3f3b0e0dfe6731d569fd1c29b"
+    ))
+    .unwrap();
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read(&first, false)),
+        (0, expected_read)
+    );
+    let mut unknown_version = write(&first, &envelope);
+    *unknown_version.last_mut().unwrap() = 3;
+    refused(&mut credentials, 40, &unknown_version);
+
+    let policy = verify_policy(&first, b"DeviceOwnerAuthentication", false);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 3, &policy),
+        (0, device_owner_reply(1, 0xdd))
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 40, &write(&first, &[])),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read(&first, true)),
+        (0, 0u32.to_le_bytes().to_vec())
+    );
+}
+
+#[test]
+fn unsupported_context_write_is_reported_once() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let mut input = with_transport_v2(write_context_data(
+        &handle,
+        context_data::PASSPHRASE_SLOT,
+        &[],
+    ));
+    assert_eq!(command_bytes(40, 0, 2, &input).len(), 73);
+    for version in [3, 4] {
+        *input.last_mut().unwrap() = version;
+        refused(&mut credentials, 40, &input);
+    }
+
+    assert_eq!(
+        credentials.diagnostics().collect::<Vec<_>>(),
+        ["SEP credential manager: cmd 40 context data type 7 has unsupported parameters"],
+    );
+}
+
+#[test]
+fn version_zero_clears_only_its_contexts_passphrase_storage() {
+    use context_data::PASSPHRASE_SLOT;
+
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (first, _) = create(&mut credentials, &mut entropy);
+    let (second, _) = create(&mut credentials, &mut entropy);
+    for handle in [&first, &second] {
+        let input = write_context_data(handle, PASSPHRASE_SLOT, b"fixture");
+        assert_eq!(ask(&mut credentials, &mut entropy, 40, &input).0, 0);
+    }
+
+    let version_zero = |input| {
+        let mut input = with_transport_v2(input);
+        *input.last_mut().unwrap() = 0;
+        input
+    };
+    let nonempty = version_zero(write_context_data(&first, PASSPHRASE_SLOT, b"replacement"));
+    refused(&mut credentials, 40, &nonempty);
+    let other_slot = version_zero(write_context_data(&first, 11, &[]));
+    refused(&mut credentials, 40, &other_slot);
+    let first_read = read_context_data(&first, PASSPHRASE_SLOT, false);
+    refused(&mut credentials, 41, &version_zero(first_read.clone()));
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &first_read),
+        (0, b"fixture".to_vec())
+    );
+
+    let clear = version_zero(write_context_data(&first, PASSPHRASE_SLOT, &[]));
+    assert_eq!(command_bytes(40, 0, 2, &clear).len(), 73);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 40, &clear),
+        (0, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &first_read),
+        (0, Vec::new())
+    );
+    let second_read = read_context_data(&second, PASSPHRASE_SLOT, false);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &second_read),
+        (0, b"fixture".to_vec())
+    );
+    let policy = verify_policy(&first, b"DeviceOwnerAuthentication", false);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 3, &policy),
+        (0, device_owner_reply(1, 0xdd))
+    );
+}
+
+#[test]
+fn an_exclusive_data_slot_discloses_its_value_only_to_its_current_context() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (first, _) = create(&mut credentials, &mut entropy);
+    let (second, _) = create(&mut credentials, &mut entropy);
+    let read_first = read_context_data(&first, 1, false);
+    let read_second = read_context_data(&second, 1, false);
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &write_context_data(&first, 1, b"first"),
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read_second),
+        (ACCESS_DENIED, Vec::new())
+    );
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &write_context_data(&second, 1, b"second"),
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read_first),
+        (ACCESS_DENIED, Vec::new())
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read_second),
+        (0, b"second".to_vec())
+    );
+    ask(
+        &mut credentials,
+        &mut entropy,
+        40,
+        &write_context_data(&second, 1, &[]),
+    );
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &read_first),
+        (0, Vec::new())
+    );
+}
+
+#[test]
+fn context_data_rejects_forbidden_or_malformed_writes() {
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (handle, _) = create(&mut credentials, &mut entropy);
+    let allowed = write_context_data(&handle, 10, b"prior");
+    assert_eq!(ask(&mut credentials, &mut entropy, 40, &allowed).0, 0);
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            40,
+            &write_context_data(&handle, 12, b"blocked")
+        )
+        .0,
+        ACCESS_DENIED,
+    );
+    for bytes in [&allowed[..26], &write_context_data(&handle, 10, &[0; 17])] {
+        assert_eq!(
+            ask(&mut credentials, &mut entropy, 40, bytes).0,
+            BAD_PARAMETER
+        );
+    }
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &read_context_data(&handle, 10, false)
+        ),
+        (0, b"prior".to_vec()),
+    );
 }
 
 #[test]
