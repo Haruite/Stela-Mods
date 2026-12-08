@@ -55,6 +55,7 @@
 //! `stela`'s is refused.
 mod addresses;
 mod assets;
+mod boot_entry;
 mod bundle;
 mod command;
 mod create;
@@ -67,6 +68,7 @@ mod format;
 pub(crate) mod home;
 pub(crate) mod host;
 mod inputs;
+mod install_efi;
 mod installed;
 mod machines;
 mod medium;
@@ -189,11 +191,15 @@ fn mount_for_run(host: &dyn Host, identifier: &str) -> Result<PathBuf> {
 /// not mounted before it.
 struct Mounted<'a> {
     host: &'a dyn Host,
+    shared: bool,
 }
 
 impl<'a> Mounted<'a> {
     fn hold(host: &'a dyn Host) -> Self {
-        Self { host }
+        Self {
+            host,
+            shared: false,
+        }
     }
 }
 
@@ -210,11 +216,16 @@ impl Drop for Mounted<'_> {
                     guid: String::new(),
                     bytes: 0,
                     content: "EFI".into(),
-                    mount: Some(mount),
+                    mount: Some(mount.clone()),
                     container: None,
                 },
             };
-            if let Err(error) = self.host.unmount(&partition) {
+            let result = if self.shared {
+                self.host.release_mount(&partition, &mount)
+            } else {
+                self.host.unmount(&partition)
+            };
+            if let Err(error) = result {
                 eprintln!("Note: {identifier} stays mounted: {error:#}");
             }
         }
@@ -485,6 +496,7 @@ enum Action {
     #[default]
     Create,
     Status,
+    InstallEfi(install_efi::Destination),
     Repair,
     /// `update`: bring the stick to this Stela, and with `--macos` (the
     /// request's `macos`) also to another macOS build.
@@ -876,6 +888,7 @@ fn stick_volume(host: &dyn Host, stick: &Path) -> Result<PathBuf> {
 /// The command a user types for `action`, as an error names it.
 fn command_words(action: &Action) -> &'static str {
     match action {
+        Action::InstallEfi(_) => "install-efi",
         Action::Repair => "repair",
         Action::UpdateStela | Action::UpdateOs => "update",
         Action::Configure => "settings",
@@ -976,6 +989,7 @@ impl Request {
         // and a `status` that must mount the stick's EFI partition want,
         // and only at a terminal.
         let boot_log = matches!(self.action, Action::BootLog);
+        let install_efi = matches!(self.action, Action::InstallEfi(_));
         let administrator = elevation::is_administrator();
         let status_mounts = cfg!(windows)
             && !administrator
@@ -984,11 +998,11 @@ impl Request {
         let rights = elevation::rights(elevation::Situation {
             windows: cfg!(windows),
             administrator,
-            dry_run: self.dry_run,
+            dry_run: self.dry_run && !install_efi,
             own_window: self.usb.as_os_str().is_empty() || boot_log || status_mounts,
             interactive: ui::attached(),
-            writes_disks: writes_disks(&self.action),
-            admin_reads: boot_log || status_mounts,
+            writes_disks: writes_disks(&self.action) && !self.dry_run,
+            admin_reads: boot_log || status_mounts || install_efi,
         });
         match rights {
             elevation::Rights::Enough => {}
@@ -1002,7 +1016,9 @@ impl Request {
                 }
                 return Ok(());
             }
-            elevation::Rights::Refuse => bail!(elevation::refused(writes_disks(&self.action))),
+            elevation::Rights::Refuse => bail!(elevation::refused(
+                writes_disks(&self.action) && !self.dry_run
+            )),
         }
         // Said once, by the run that has the rights.
         if let Some(disk) = found {
@@ -1093,7 +1109,10 @@ impl Request {
             builds: builds::SUPPORTED,
             models: SUPPORTED_MODELS,
         };
-        let _mounted = Mounted::hold(environment.host);
+        let _mounted = Mounted {
+            host: environment.host,
+            shared: install_efi,
+        };
         closed(environment.ui, self.act(&environment))
     }
 
@@ -1228,6 +1247,14 @@ impl Request {
         tests::DISPATCHED.with_borrow_mut(|done| done.push(tests::command_of(&action)));
         match action {
             Action::Create => return self.create(environment),
+            Action::InstallEfi(destination) => {
+                return install_efi::install(
+                    environment.host,
+                    &self.usb,
+                    &destination,
+                    self.dry_run,
+                );
+            }
             Action::Status => return doctor::status(environment, &self.usb, self.full),
             Action::Uninstall => return uninstall(environment, &self.usb, self.dry_run),
             _ => {}
@@ -1371,7 +1398,11 @@ impl Request {
                 }
                 Ok(report)
             }
-            Action::Home | Action::Create | Action::Status | Action::Uninstall => {
+            Action::Home
+            | Action::Create
+            | Action::InstallEfi(_)
+            | Action::Status
+            | Action::Uninstall => {
                 unreachable!("these run without the setup record")
             }
         }

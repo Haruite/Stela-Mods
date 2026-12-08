@@ -291,6 +291,17 @@ pub(crate) struct PartitionInfo {
     pub(crate) container: Option<String>,
 }
 
+/// The GPT identity and byte range used in a UEFI hard drive device path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BootPartition {
+    pub(super) number: u32,
+    pub(super) guid: stela_formats::payload::gpt::Guid,
+    pub(super) kind: stela_formats::payload::gpt::Guid,
+    pub(super) offset: u64,
+    pub(super) bytes: u64,
+    pub(super) sector: u64,
+}
+
 /// What the PC's CPU offers the engine.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Cpu {
@@ -304,6 +315,10 @@ pub(crate) trait Host {
     fn disks(&self) -> Result<Vec<Disk>>;
     /// A partition by its identifier, such as `disk1s2`.
     fn partition(&self, identifier: &str) -> Result<PartitionInfo>;
+    /// The partition's GPT type, number and physical disk geometry.
+    fn boot_partition(&self, identifier: &str) -> Result<BootPartition> {
+        bail!("this host cannot read the UEFI partition geometry of {identifier}")
+    }
     /// A whole disk's serial number, as its NVMe or ATA controller reports
     /// it and `stela.efi` reads it; `None` when the host cannot tell.
     fn serial(&self, disk: &str) -> Result<Option<String>>;
@@ -314,6 +329,10 @@ pub(crate) trait Host {
     /// Unmount `partition`'s volume, or every volume of the APFS container
     /// it backs.
     fn unmount(&self, partition: &PartitionInfo) -> Result<()>;
+    /// Release the access path the installer added to a shared partition.
+    fn release_mount(&self, partition: &PartitionInfo, _path: &Path) -> Result<()> {
+        self.unmount(partition)
+    }
     /// Mount the volume on partition `identifier` and return where.
     fn mount(&self, identifier: &str) -> Result<PathBuf>;
     /// This computer's CPU, for a disk it boots itself.

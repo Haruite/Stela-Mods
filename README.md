@@ -72,6 +72,41 @@ and supports the Metal3 and Apple7 GPU families.
    stick.
 4. Boot the PC from the USB stick.
 
+### Boot installed macOS from an internal drive
+
+Use a Stela build that includes `install-efi`. Boot the installed macOS from
+its Stela USB once so the stick records the system partition. Then run the
+command in Windows or Linux on the PC in UEFI mode.
+
+Use the ESP's GPT partition GUID for `--esp` and the installed Stela region's
+GPT partition GUID for `--target`. The ESP type is
+`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`. The Stela region type is
+`09137F55-F9C2-4DE6-B5DE-5A68DF821BDC`.
+
+**Windows** — open PowerShell as administrator. Use the listed `Guid` values.
+Replace the sample disk and partition numbers and the USB drive letter.
+Check the preview before running the last line.
+
+```powershell
+Get-Partition | Format-Table DiskNumber, PartitionNumber, DriveLetter, GptType, Guid
+$esp = (Get-Partition -DiskNumber 3 -PartitionNumber 5).Guid
+$stela = (Get-Partition -DiskNumber 3 -PartitionNumber 6).Guid
+.\stela.exe install-efi F:\ --esp $esp --target $stela --dry-run
+.\stela.exe install-efi F:\ --esp $esp --target $stela
+```
+
+**Linux** — use the listed `PARTUUID` values. Replace the sample ESP, Stela
+region and USB device names. The system needs `efivarfs` mounted. Check the
+preview before running the last line.
+
+```sh
+lsblk -o NAME,PARTTYPE,PARTUUID
+esp=$(lsblk -ndo PARTUUID /dev/nvme0n1p1)
+stela=$(lsblk -ndo PARTUUID /dev/nvme0n1p6)
+sudo ./stela install-efi /dev/sdb --esp "$esp" --target "$stela" --dry-run
+sudo ./stela install-efi /dev/sdb --esp "$esp" --target "$stela"
+```
+
 ## Update
 
 Download the new `stela`, plug the USB stick in and run:

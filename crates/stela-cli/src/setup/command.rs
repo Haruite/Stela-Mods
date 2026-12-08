@@ -24,6 +24,8 @@ pub(crate) enum Command {
                       erasing needs --confirm-disk."
     )]
     Create(Box<Create>),
+    /// Install a boot entry for an internal Stela system
+    InstallEfi(InstallEfi),
     /// Bring a stick to this version of Stela
     #[command(
         long_about = "Replace the stick's Stela with this version and prepare its boot\n\
@@ -37,13 +39,13 @@ pub(crate) enum Command {
                       Finishes an interrupted create or update."
     )]
     Repair(Repair),
-    /// Show what is on a stick and whether it is healthy; changes nothing
+    /// Show the stick's contents and health
     #[command(
         long_about = "Show what is on the stick and whether it is healthy. Changes nothing.\n\
                       Exits 1 when something needs doing, and names the command."
     )]
     Status(Status),
-    /// Change a stick's Wi-Fi, network addresses and approved USB4 devices
+    /// Change the stick's Wi-Fi, network or USB4 settings
     #[command(long_about = "Without options, asks for each setting on a terminal.")]
     Settings(Settings),
     /// Save the boot logs for a bug report
@@ -80,6 +82,14 @@ impl Command {
     pub(crate) fn request(self, global: Global) -> Result<Request, clap::Error> {
         let mut request = match self {
             Self::Create(command) => command.request(),
+            Self::InstallEfi(command) => Request {
+                action: Action::InstallEfi(super::install_efi::Destination {
+                    esp: command.esp,
+                    target: command.target,
+                }),
+                usb: command.stick,
+                ..Request::default()
+            },
             Self::Update(command) => command.request(),
             Self::Repair(command) => command.request(),
             Self::Status(command) => Request {
@@ -134,6 +144,19 @@ impl Stick {
             ..Request::default()
         }
     }
+}
+
+#[derive(Args)]
+pub(crate) struct InstallEfi {
+    /// The Stela USB used to boot this installation.
+    #[arg(value_name = "STICK", value_parser = path())]
+    stick: PathBuf,
+    /// GPT GUID of the EFI system partition
+    #[arg(long, value_name = "GPT_GUID", value_parser = super::install_efi::guid)]
+    esp: stela_formats::payload::gpt::Guid,
+    /// GPT GUID of the installed Stela region
+    #[arg(long, value_name = "GPT_GUID", value_parser = super::install_efi::guid)]
+    target: stela_formats::payload::gpt::Guid,
 }
 
 /// The macOS a stick installs, by version (27.2), build (26B123) or

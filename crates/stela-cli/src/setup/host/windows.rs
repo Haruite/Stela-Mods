@@ -718,6 +718,28 @@ impl Host for System {
         })
     }
 
+    fn boot_partition(&self, identifier: &str) -> Result<super::BootPartition> {
+        use stela_formats::payload::gpt::Guid;
+
+        let (_, entry, sector) = self.entry(identifier)?;
+        let guid = Guid::parse(&entry.guid)
+            .with_context(|| format!("{identifier} has no GPT partition GUID"))?;
+        let kind = if entry.content == "EFI" {
+            Guid::ESP
+        } else {
+            Guid::parse(&entry.content)
+                .with_context(|| format!("{identifier} has no GPT partition type"))?
+        };
+        Ok(super::BootPartition {
+            number: entry.number,
+            guid,
+            kind,
+            offset: entry.offset,
+            bytes: entry.bytes,
+            sector,
+        })
+    }
+
     fn serial(&self, disk: &str) -> Result<Option<String>> {
         let number = disk_number(disk)?;
         let drive = open(&drive_path(number), 0)
@@ -770,6 +792,19 @@ impl Host for System {
             .with_context(|| format!("cannot open {} ({ADMIN})", partition.identifier))?;
         control(&handle, FSCTL_DISMOUNT_VOLUME, &[], 0)
             .with_context(|| format!("cannot dismount {}", partition.identifier))?;
+        Ok(())
+    }
+
+    fn release_mount(&self, partition: &PartitionInfo, path: &Path) -> Result<()> {
+        if let Some(volume) = self.volume_on(&partition.identifier)?
+            && volume.paths.iter().any(|mounted| mounted == path)
+        {
+            // SAFETY: this is a NUL-terminated access path for the verified volume.
+            if unsafe { DeleteVolumeMountPointW(wide(path).as_ptr()) } == 0 {
+                return Err(last_error())
+                    .with_context(|| format!("cannot remove the mount at {}", path.display()));
+            }
+        }
         Ok(())
     }
 

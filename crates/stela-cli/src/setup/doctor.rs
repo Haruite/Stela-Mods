@@ -51,10 +51,20 @@ use {
 };
 
 /// A host partition as an APFS source.
-struct Partition<'a> {
+pub(super) struct Partition<'a> {
     host: &'a dyn Host,
     identifier: String,
     bytes: u64,
+}
+
+impl<'a> Partition<'a> {
+    pub(super) fn new(host: &'a dyn Host, identifier: &str, bytes: u64) -> Self {
+        Self {
+            host,
+            identifier: identifier.into(),
+            bytes,
+        }
+    }
 }
 
 impl ReadAt for Partition<'_> {
@@ -78,11 +88,7 @@ impl ReadAt for Partition<'_> {
 /// directories, whether it has a staged update, and the boot directories
 /// of its paired recoveryOS and System Recovery (`stela_loader::recovery`).
 fn systems(host: &dyn Host, identifier: &str, bytes: u64) -> Vec<String> {
-    let mut disk = Partition {
-        host,
-        identifier: identifier.into(),
-        bytes,
-    };
+    let mut disk = Partition::new(host, identifier, bytes);
     let partitions = match apfs::container_partitions(&mut disk) {
         Ok(partitions) => partitions,
         Err(_) => return Vec::new(),

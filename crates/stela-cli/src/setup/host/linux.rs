@@ -506,6 +506,50 @@ impl Host for System {
         })
     }
 
+    fn boot_partition(&self, identifier: &str) -> Result<super::BootPartition> {
+        use stela_formats::payload::gpt::Guid;
+
+        checked(identifier, true)?;
+        let device = lsblk(Some(identifier))?
+            .into_iter()
+            .next()
+            .with_context(|| format!("lsblk does not list {identifier}"))?;
+        let guid = device
+            .partuuid
+            .as_deref()
+            .and_then(Guid::parse)
+            .with_context(|| format!("{identifier} has no GPT partition GUID"))?;
+        let kind = device
+            .parttype
+            .as_deref()
+            .and_then(Guid::parse)
+            .with_context(|| format!("{identifier} has no GPT partition type"))?;
+        let sysfs = Path::new("/sys/class/block");
+        let parent = device
+            .pkname
+            .as_deref()
+            .context("partition has no parent disk")?;
+        checked(parent, false)?;
+        let read = |name: &str, attribute: &str| -> Result<u64> {
+            let path = sysfs.join(name).join(attribute);
+            read_trimmed(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?
+                .parse()
+                .with_context(|| format!("invalid value in {}", path.display()))
+        };
+        Ok(super::BootPartition {
+            number: u32::try_from(read(identifier, "partition")?)?,
+            guid,
+            kind,
+            // Linux's sysfs partition starts are in 512-byte units.
+            offset: read(identifier, "start")?
+                .checked_mul(512)
+                .context("partition offset overflow")?,
+            bytes: device.size,
+            sector: read(parent, "queue/logical_block_size")?,
+        })
+    }
+
     fn serial(&self, disk: &str) -> Result<Option<String>> {
         checked(disk, false)?;
         // A loop device has no hardware, and no serial number.

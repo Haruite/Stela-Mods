@@ -215,9 +215,17 @@ mod tests {
     }
 
     #[test]
-    fn help_lists_the_six_commands_and_hides_the_rest() {
+    fn help_lists_the_public_commands_and_hides_the_rest() {
         let help = Cli::command().render_help().to_string();
-        for command in ["create", "update", "repair", "status", "settings", "log"] {
+        for command in [
+            "create",
+            "install-efi",
+            "update",
+            "repair",
+            "status",
+            "settings",
+            "log",
+        ] {
             assert!(
                 help.contains(&format!("\n  {command} ")),
                 "{command}: {help}"

@@ -275,7 +275,7 @@ pub(super) fn bytes(directory: &Path) -> Result<u64> {
     Ok(total)
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(super) fn sha256_file(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut file =
         fs::File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
