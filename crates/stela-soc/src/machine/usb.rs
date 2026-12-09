@@ -160,10 +160,12 @@ impl AppleDevices {
             bluetooth,
             audio,
         } = cables;
-        let extras =
-            usize::from(network.is_some()) + usize::from(bluetooth.is_some()) + usize::from(audio);
-        if 1 + extras + disks.len() > hub::MAX_PORTS {
-            return Err(refuse!("the native hub has seven ports"));
+        let disk_ports = UsbCables::disk_ports(network.is_some(), bluetooth.is_some(), audio);
+        if disks.len() > disk_ports {
+            return Err(refuse!(
+                "the native hub has {disk_ports} free ports for disks",
+                disk_ports
+            ));
         }
         let network = network
             .map(|mac| Ecm::with_model(mac, crate::usb::ecm::Model::Ncm))

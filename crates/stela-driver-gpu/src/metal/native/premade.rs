@@ -188,12 +188,11 @@ pub(super) fn image_job(
     info: ImageInfo,
     memory_types: Vec<u32>,
     mapped: bool,
-    dedicated: bool,
 ) -> Job {
     let device = device.clone();
     Job::new(key, Owner::Backend, move || {
         let made = (!gone.load(Ordering::Acquire))
-            .then(|| make_image(&device, &info, &memory_types, mapped, dedicated))
+            .then(|| make_image(&device, &info, &memory_types, mapped))
             .flatten()
             .map(Kind::Image);
         Box::new(Making { made, gone, device }) as Made
@@ -229,15 +228,13 @@ pub(super) fn block_job(
     })
 }
 
-/// Creates an image of `info` in its own allocation. The caller chooses
-/// whether to dedicate the allocation to the image. It is zeroed by
-/// clearing the image, so it takes no fill buffers.
+/// Creates an image in its own allocation with dedication when the driver
+/// requires it. Clearing the image zeros it without fill buffers.
 fn make_image(
     device: &ash::Device,
     info: &ImageInfo,
     memory_types: &[u32],
     mapped: bool,
-    dedicated: bool,
 ) -> Option<Image> {
     let image = objects::image(info, |create| {
         // SAFETY: the create info and its chain outlive the call.
@@ -245,7 +242,7 @@ fn make_image(
     })
     .ok()?;
     let (needs, hints) = super::image_requirements(device, image);
-    let dedicated = dedicated || hints.requires_dedicated_allocation == vk::TRUE;
+    let dedicated = super::image_needs_dedicated_allocation(&hints);
     let allocation = dedicated.then(|| vk::MemoryDedicatedAllocateInfo::default().image(image));
     let allowed = memory_types
         .iter()

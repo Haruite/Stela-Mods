@@ -436,7 +436,7 @@ mod tests {
         );
         assert_eq!(fake.read("BootNext").unwrap().unwrap().bytes, [4, 0]);
         let mut installed = fake.read("Boot0002").unwrap().unwrap();
-        let manual_label: Vec<_> = "Stela (Lexar)"
+        let manual_label: Vec<_> = "Stela (Internal)"
             .encode_utf16()
             .chain([0])
             .flat_map(u16::to_le_bytes)
@@ -447,7 +447,7 @@ mod tests {
         fake.write("Boot0002", &installed).unwrap();
         assert_eq!(
             register(&fake, &esp()).unwrap(),
-            (2, "Stela (Lexar)".into())
+            (2, "Stela (Internal)".into())
         );
         assert_eq!(
             order(fake.read(ORDER).unwrap().as_ref()).unwrap(),

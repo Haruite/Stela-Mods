@@ -40,10 +40,10 @@ use stela_drivers::{
     probe::{NativeServices, native::usb4, probe_observed},
 };
 use stela_runtime::pc::{
-    device_starts,
+    boot_partitions, device_starts,
     disk_plan::{LocateError, Plan},
     disk_writes::{Pending, Purpose, Update},
-    gpt::{Guid, PartitionDevice},
+    gpt::{self, Guid, PartitionDevice},
     storage::{self, Named, Target},
 };
 
@@ -1787,9 +1787,14 @@ pub struct Selection<'a> {
     pub usb_disks: &'a [String],
     /// The Wi-Fi network to join; without one a Wi-Fi adapter stays down.
     pub wifi: Option<&'a stela_drivers::net::wifi::network::Network>,
-    /// With `--external-disks`, the guest hub's free ports, which every disk
-    /// left over fills in probe order.
-    pub external: Option<usize>,
+    /// With `--external-disks`, fill free ports with the remaining disks.
+    pub external: bool,
+    /// USB storage ports before explicit disks or boot partitions are taken.
+    pub usb_ports: usize,
+    /// The GPT partition from which the firmware loaded this image.
+    pub boot_partition: Option<Guid>,
+    /// Share the file-system partitions on the boot disk with the guest.
+    pub share_boot_partitions: bool,
     /// Where the firmware found the disk Stela started from
     /// (`Handoff::boot_disk`), for the account of a failed search.
     pub boot_disk: Option<&'a str>,
@@ -1832,6 +1837,9 @@ pub unsafe fn open(
         usb_disks,
         wifi,
         external,
+        usb_ports,
+        boot_partition,
+        share_boot_partitions,
         boot_disk,
         device_skips,
         device_needs,
@@ -1949,6 +1957,18 @@ pub unsafe fn open(
         .chain(preboot.map(|target| Named::Disk(target.clone())))
         .chain(fdr.map(Named::Host))
         .collect();
+    let serve = |inner: Box<dyn BlockDevice>| -> Box<dyn BlockDevice> {
+        Box::new(Service {
+            inner,
+            root,
+            running: 0,
+            signals: Cell::new(None),
+            looked: Cell::new(staged_disk::LookGate::default()),
+            heard: staged_disk::SignalWatch::default(),
+            failures: 0,
+            started: Vec::new(),
+        })
+    };
     let service = |partition: PartitionDevice<Window>, role: &str| -> Box<dyn BlockDevice> {
         output::arguments(format_args!(
             "HOST PARTITION serial={} partition={} blocks={} block_size={} rotation={}{role}\n",
@@ -1962,16 +1982,7 @@ pub unsafe fn open(
             super::ident::Kind::Disk,
             &format!("{:?}", partition.disk().transport),
         );
-        Box::new(Service {
-            inner: Box::new(partition),
-            root,
-            running: 0,
-            signals: Cell::new(None),
-            looked: Cell::new(staged_disk::LookGate::default()),
-            heard: staged_disk::SignalWatch::default(),
-            failures: 0,
-            started: Vec::new(),
-        })
+        serve(Box::new(partition))
     };
     // The USB's log, when its disk is here and the start does not write on
     // to it already: a stop keeps the step's lines there.
@@ -2230,6 +2241,7 @@ pub unsafe fn open(
         .map(|guid| (Named::Unique(guid), Optional::Store))
         .into_iter()
         .chain(log.map(|guid| (Named::Host(guid), Optional::Log)))
+        .chain(boot_partition.map(|guid| (Named::Host(guid), Optional::Boot)))
         .collect();
     // The controllers that could hold a missing disk and were not driven.
     let not_driven = devices
@@ -2324,14 +2336,40 @@ pub unsafe fn open(
     ) {
         model.clone_from(&disk.whole().identity().model);
     }
+    // The boot partition reserves its disk even if there is no boot log.
+    // Open USB partitions against the same shared driver as any Stela users.
+    let boot = optional
+        .last()
+        .filter(|(_, which)| matches!(which, Optional::Boot))
+        .and_then(|_| opened.last());
+    let partitions = if let Some(boot) = boot.filter(|_| share_boot_partitions) {
+        let ports = usb_ports.saturating_sub(usb_disks.len());
+        boot_partitions::open(boot, &opened, ports).unwrap_or_else(|error| {
+            output::arguments(format_args!(
+                "HOST BOOT DISK partitions left out: {error}\n"
+            ));
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    if let Some(guid) = boot_partition.filter(|_| boot.is_none()) {
+        // An ambiguous boot partition must never lead to a raw USB disk.
+        devices.disks.retain_mut(|disk| {
+            !gpt::read(&mut **disk)
+                .is_ok_and(|table| table.partitions.iter().any(|p| p.unique_guid == guid))
+        });
+    }
     let (mut store_partition, mut log_partition) = (None, None);
     for (_, which) in optional.iter().rev() {
+        let partition = opened.pop().expect("an optional partition");
+        let target = match which {
+            Optional::Store => &mut store_partition,
+            Optional::Log => &mut log_partition,
+            Optional::Boot => continue,
+        };
         let role = format!(" ({})", which.role());
-        let partition = Some(service(opened.pop().expect("an optional partition"), &role));
-        match which {
-            Optional::Store => store_partition = partition,
-            Optional::Log => log_partition = partition,
-        }
+        *target = Some(service(partition, &role));
     }
     let fdr = fdr.map(|_| service(opened.pop().expect("FDR storage"), " (FDR storage)"));
     let preboot = preboot.map(|_| {
@@ -2345,20 +2383,36 @@ pub unsafe fn open(
         .into_iter()
         .map(|partition| service(partition, ""))
         .collect();
-    let mut taken = usb_disks
+    let mut whole_usb = |disk: Box<dyn BlockDevice>| {
+        let disk = Shared::new(disk);
+        host_disks.add(&disk);
+        let disk = disk.whole();
+        output::arguments(format_args!(
+            "HOST USB DISK serial={} model={:?} blocks={} block_size={} read_only={} \
+                 rotation={}\n",
+            stela_contracts::masked::Tail(&disk.identity().serial),
+            disk.identity().model,
+            disk.identity().blocks,
+            disk.identity().block_size,
+            disk.identity().read_only,
+            disk.identity().features.rotation
+        ));
+        serve(Box::new(disk))
+    };
+    let mut usb_disks = usb_disks
         .iter()
         .map(|serial| {
             storage::take(&mut devices.disks, serial)
+                .map(&mut whole_usb)
                 .map_err(|error| refuse!("USB storage {serial}: {error}", serial, %error))
         })
         .collect::<Result<Vec<_>>>()?;
-    // With `--external-disks`, every disk left, in probe order, up to the
-    // hub's free ports; the rest are reported.
-    if let Some(ports) = external {
-        let rest = core::mem::take(&mut devices.disks);
-        for (index, disk) in rest.into_iter().enumerate() {
+    usb_disks.extend(partitions.into_iter().map(|disk| serve(Box::new(disk))));
+    if external {
+        let ports = usb_ports.saturating_sub(usb_disks.len());
+        for (index, disk) in core::mem::take(&mut devices.disks).into_iter().enumerate() {
             if index < ports {
-                taken.push(disk);
+                usb_disks.push(whole_usb(disk));
             } else {
                 output::arguments(format_args!(
                     "HOST DISK serial={} left out: the guest's hub has no free port\n",
@@ -2367,34 +2421,6 @@ pub unsafe fn open(
             }
         }
     }
-    let usb_disks = taken
-        .into_iter()
-        .map(|disk| {
-            let disk = Shared::new(disk);
-            host_disks.add(&disk);
-            let disk = disk.whole();
-            output::arguments(format_args!(
-                "HOST USB DISK serial={} model={:?} blocks={} block_size={} read_only={} \
-                 rotation={}\n",
-                stela_contracts::masked::Tail(&disk.identity().serial),
-                disk.identity().model,
-                disk.identity().blocks,
-                disk.identity().block_size,
-                disk.identity().read_only,
-                disk.identity().features.rotation
-            ));
-            Box::new(Service {
-                inner: Box::new(disk),
-                root,
-                running: 0,
-                signals: Cell::new(None),
-                looked: Cell::new(staged_disk::LookGate::default()),
-                heard: staged_disk::SignalWatch::default(),
-                failures: 0,
-                started: Vec::new(),
-            }) as Box<dyn BlockDevice>
-        })
-        .collect();
     Ok(Opened {
         services,
         medium,
@@ -2726,6 +2752,7 @@ impl From<crate::Refusal> for Refused {
 enum Optional {
     Store,
     Log,
+    Boot,
 }
 
 impl Optional {
@@ -2733,6 +2760,7 @@ impl Optional {
         match self {
             Optional::Store => "translation store",
             Optional::Log => "boot log",
+            Optional::Boot => "boot volume",
         }
     }
 }

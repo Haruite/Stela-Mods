@@ -33,7 +33,8 @@
 //! 0xfffffe00092954b8, names in `__cmdTable` 0xfffffe000cb3cc78); [`acm`]
 //! cites it per command. [`acm::Credentials`] serves context create and
 //! delete, handle queries, externalization, PassphraseEntered credentials,
-//! credential queries and removal, policy verification and boolean ACL
+//! PassphraseExtractable credentials, credential queries and removal,
+//! policy verification and boolean ACL
 //! constraints ([`policy`]), context data ([`context_data`]), the logging
 //! level and the environment variables ([`environment`]).
 //! Every other command is refused with [`UNSUPPORTED`] and named once in the
@@ -43,8 +44,8 @@
 //! 0xfffffe0009290c80 stores it, and `verifyPolicyDeviceOwnerAuthenticationImpl`
 //! 0xfffffe000929eeb0 looks only for a PasscodeValidated credential. The
 //! password is checked by the keystore's verify ([`super::keystore`]), which
-//! reads the PassphraseEntered credential of the context its secret names
-//! through [`Link`] and, when the passphrase opens the user's keybag, grants
+//! reads the submitted passphrase of the context its secret names through
+//! [`Link`] and, when the passphrase opens the user's keybag, grants
 //! PasscodeValidated to the request's context.
 mod acm;
 mod context_data;

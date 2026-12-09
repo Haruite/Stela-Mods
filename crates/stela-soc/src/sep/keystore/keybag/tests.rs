@@ -1214,6 +1214,71 @@ fn verify_body(handle: i32, secret: &[u8], acm: &[u8], flags: u64) -> Vec<u8> {
     bytes
 }
 
+#[test]
+fn lock_screen_period_requires_the_target_users_password_and_survives_restart() {
+    use crate::sep::{keystore::dictionary, state};
+    use stela_drivers::block::{RamDisk, Shared};
+
+    let disk = Shared::new(Box::new(RamDisk::new("sep-state", 128, 512)));
+    let location = state::Location::Partition { disk, first: 0 };
+    let mut sep = Sep::new(ROOT);
+    sep.keystore
+        .attach_configuration_store(state::lock_screen_store(&location));
+    let user = sep.create(2, SECRET);
+    sep.bind(user).unwrap();
+    let mut entropy = acm::counter();
+    let (settings_context, _) = acm::create(&mut sep.credentials, &mut entropy);
+    let context = dictionary::tagged(4, &settings_context);
+    let fields =
+        dictionary::dictionary(&[(b"acmh", context), (b"gp", dictionary::signed_number(900))]);
+    let mut body = 1u64.to_le_bytes().to_vec();
+    body.extend_from_slice(&SESSION_BAG.to_le_bytes());
+    body.extend_from_slice(&1u32.to_le_bytes());
+    blob(&mut body, &fields);
+    let mut read = 1u64.to_le_bytes().to_vec();
+    read.extend_from_slice(&SESSION_BAG.to_le_bytes());
+    let response = |period| {
+        reply_blob(&dictionary::dictionary(&[(
+            b"gp",
+            dictionary::signed_number(period),
+        )]))
+    };
+    let write_wrong = acm::write_context_data(&settings_context, 5, b"wrong");
+    assert_eq!(
+        acm::ask(&mut sep.credentials, &mut entropy, 40, &write_wrong).0,
+        0
+    );
+    let refusal = sep.ask(2, SET_CONFIGURATION, 0, &body).unwrap_err();
+    assert_eq!(refusal.answer.unwrap().frame.parameter, BAD_PASSCODE_STATUS);
+    assert_eq!(
+        sep.ask(2, super::super::GET_CONFIGURATION, 0, &read),
+        Ok(response(0))
+    );
+    let write_right = acm::write_context_data(&settings_context, 5, SECRET);
+    assert_eq!(
+        acm::ask(&mut sep.credentials, &mut entropy, 40, &write_right).0,
+        0
+    );
+    assert_eq!(sep.ask(2, SET_CONFIGURATION, 0, &body), Ok(vec![0; 16]));
+    assert_eq!(
+        sep.ask(2, super::super::GET_CONFIGURATION, 0, &read),
+        Ok(response(900))
+    );
+    assert_eq!(sep.ss(SESSION_BAG), 1);
+
+    let saved = sep.save(2, user);
+    drop(sep);
+    let mut sep = Sep::new(ROOT);
+    sep.keystore
+        .attach_configuration_store(state::lock_screen_store(&location));
+    let user = sep.load(&saved).unwrap();
+    sep.bind(user).unwrap();
+    assert_eq!(
+        sep.ask(2, super::super::GET_CONFIGURATION, 0, &read),
+        Ok(response(900))
+    );
+}
+
 /// Verify (0x21) checks the passcode through the same derivation as an
 /// unlock and changes nothing: a locked bag stays locked.
 #[test]
@@ -1260,7 +1325,7 @@ fn verify_checks_the_passcode_without_unlocking() {
 }
 
 /// The password check LocalAuthentication makes: ACM context P holds the
-/// typed password as PassphraseEntered, context A is the request's; verify
+/// typed password as PassphraseExtractable, context A is the request's; verify
 /// with the ACM secret flag names P as the secret and A as the ACM blob.
 /// Only a passphrase that opens the user's bag gives A PasscodeValidated,
 /// which DeviceOwner policies then accept.
@@ -1291,7 +1356,7 @@ fn an_acm_password_check_validates_the_requests_context_only_with_the_right_pass
     };
 
     let wrong = context(&mut sep, &mut entropy);
-    let typed = acm::add_passphrase(&wrong, b"wrong horse", 1);
+    let typed = acm::add_extractable_passphrase(&wrong, b"wrong horse", 1);
     assert_eq!(acm::ask(&mut sep.credentials, &mut entropy, 5, &typed).0, 0);
     let request = context(&mut sep, &mut entropy);
     // LocalAuthentication records session data before checking the password.
@@ -1312,7 +1377,7 @@ fn an_acm_password_check_validates_the_requests_context_only_with_the_right_pass
     assert!(!satisfied(&mut sep, &request));
 
     let right = context(&mut sep, &mut entropy);
-    let typed = acm::add_passphrase(&right, SECRET, 1);
+    let typed = acm::add_extractable_passphrase(&right, SECRET, 1);
     assert_eq!(acm::ask(&mut sep.credentials, &mut entropy, 5, &typed).0, 0);
     assert_eq!(verify(&mut sep, &right, &request), Ok(vec![0; 8]));
     assert!(satisfied(&mut sep, &request));

@@ -369,23 +369,16 @@ fn vulkan_failures_map_to_metal_errors() {
 }
 
 #[test]
-fn nvk_avoids_optional_large_compressed_image_allocations() {
-    use super::allow_dedicated_image_memory;
-    use crate::metal::vulkan::DriverId;
+fn internal_images_dedicate_memory_only_when_required() {
+    use super::image_needs_dedicated_allocation;
 
-    let large = 2 << 20;
-    let uncompressed = vk::MemoryDedicatedRequirements::default();
-    let preferred = vk::MemoryDedicatedRequirements::default().prefers_dedicated_allocation(true);
-    let required = preferred.requires_dedicated_allocation(true);
-    let nvk = DriverId::MesaNvk;
-    assert!(allow_dedicated_image_memory(nvk, large, &uncompressed));
-    assert!(allow_dedicated_image_memory(nvk, large - 1, &preferred));
-    assert!(!allow_dedicated_image_memory(nvk, large, &preferred));
-    assert!(allow_dedicated_image_memory(nvk, large, &required));
-
-    for driver in [DriverId::MesaRadv, DriverId::IntelOpenSourceMesa] {
-        assert!(allow_dedicated_image_memory(driver, large, &preferred));
-    }
+    let ordinary = vk::MemoryDedicatedRequirements::default();
+    let preferred = ordinary.prefers_dedicated_allocation(true);
+    assert!(!image_needs_dedicated_allocation(&ordinary));
+    assert!(!image_needs_dedicated_allocation(&preferred));
+    assert!(image_needs_dedicated_allocation(
+        &preferred.requires_dedicated_allocation(true)
+    ));
 }
 
 #[test]

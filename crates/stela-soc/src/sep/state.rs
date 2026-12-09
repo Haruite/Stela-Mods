@@ -1,10 +1,12 @@
 //! Where the SEP keeps its state between power cycles: the UID/GID roots
-//! ([`super::keys`]) and the anti-replay store ([`super::store`]).
+//! ([`super::keys`]), the anti-replay store ([`super::store`]), and the
+//! authenticated user's Lock Screen configuration.
 //!
 //! On an installed machine it is the machine-state partition, after the NOR
 //! image (one small partition holds the NOR, NVRAM and the SEP's
 //! anti-replay storage). Its first [`ROOTS_BYTES`] hold the
-//! roots record, the rest the store's two banks ([`super::store::persist`]).
+//! roots record, followed by the anti-replay store's two banks and the
+//! two configuration banks in the reserved tail.
 //! An all-zero area is one never used, which the SEP provisions on its first
 //! activation, as a new Mac's SEP has fresh state; any other content must
 //! hold valid roots and a store, so a damaged area refuses instead of being
@@ -42,6 +44,9 @@ const IDENTITY_MAGIC: &[u8; 8] = b"STSEPI01";
 const IDENTITY_AT: usize = 0x800;
 const IDENTITY_BYTES: usize = IDENTITY_MAGIC.len() + 8 + 32;
 const _: () = assert!(RECORD_BYTES <= IDENTITY_AT && IDENTITY_AT + IDENTITY_BYTES <= ROOTS_BYTES);
+const LOCK_SCREEN_AT: usize = ROOTS_BYTES + 2 * BANK_BYTES;
+const LOCK_SCREEN_BYTES: usize = 2 * BANK_BYTES;
+const _: () = assert!((LOCK_SCREEN_AT + LOCK_SCREEN_BYTES) as u64 <= BYTES);
 
 type Root = Zeroizing<[u8; ROOT_BYTES]>;
 /// The opened store and whether it was provisioned now.
@@ -159,6 +164,29 @@ fn areas(
         .window(first + roots_blocks, (BYTES - ROOTS_BYTES as u64) / block)
         .map_err(fault)?;
     Ok((roots_area, banks))
+}
+
+pub(super) fn lock_screen_store(location: &Location) -> Result<Box<dyn Backend>> {
+    let Location::Partition { disk, first } = location else {
+        return Ok(Box::new(Volatile::default()));
+    };
+    let probe = disk.window(*first, 1).map_err(fault)?;
+    let block = probe.identity().block_size as usize;
+    if block == 0
+        || !LOCK_SCREEN_AT.is_multiple_of(block)
+        || !LOCK_SCREEN_BYTES.is_multiple_of(block)
+    {
+        return Err(refuse!(
+            "SEP Lock Screen configuration has incompatible block geometry"
+        ));
+    }
+    let first = first
+        .checked_add((LOCK_SCREEN_AT / block) as u64)
+        .ok_or(refuse!("SEP Lock Screen configuration offset overflows"))?;
+    let area = disk
+        .window(first, (LOCK_SCREEN_BYTES / block) as u64)
+        .map_err(fault)?;
+    Ok(Box::new(HostStore::new(Box::new(area))?))
 }
 
 /// Check the record's magic and checksum; the roots themselves bind to the

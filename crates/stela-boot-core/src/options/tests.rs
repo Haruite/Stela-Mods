@@ -158,10 +158,15 @@ fn setup_lines_parse_and_serialize_identically() {
     );
     let options = round_trip(&preboot);
     assert!(options.bundle && options.external_disks);
+    assert!(options.boot_disk_partitions);
     assert_eq!(options.ecid, Some(0x1234));
     assert_eq!(options.to_string(), preboot);
     let bundle = format!("--system --storage {DISK} --nor {DISK} --bundle \\EFI\\stela\\r");
     assert_eq!(round_trip(&bundle).to_string(), bundle);
+    let without_shares = format!("{preboot} {NO_BOOT_DISK_PARTITIONS}");
+    let options = round_trip(&without_shares);
+    assert!(!options.boot_disk_partitions);
+    assert!(options.external_disks);
 }
 
 #[test]

@@ -781,6 +781,43 @@ fn keybag_create(passcode: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn a_rejected_passcode_returns_its_status_without_a_device_fault() {
+    let mut os = SepOs::new(None).with_services(store(), true, None).unwrap();
+    map_shared(&mut os, shm(0x1234_4000, 0x20)).unwrap();
+    register(&mut os, keystore::ID, 0x8000, 0x8000);
+    let mut ram = stela_contracts::dma::test_support::Ram::new(0x10_0000, 0x10000);
+
+    let request = keybag_create(&[]);
+    ram.bytes[..request.len()].copy_from_slice(&request);
+    reply(&mut os, keystore::tests::frame(1, 21, request.len())).unwrap();
+    assert_eq!(dma(&mut os, &mut ram).unwrap()[0].parameter, 0);
+
+    // Verify variant 1 takes the session, handle, passcode, ACM blob and flags.
+    let mut fields = 0x1f5u64.to_le_bytes().to_vec();
+    fields.extend_from_slice(&ram.bytes[0x8000 + 88..0x8000 + 92]);
+    fields.extend_from_slice(&1u32.to_le_bytes());
+    fields.extend_from_slice(b"x\0\0\0");
+    fields.extend_from_slice(&0u32.to_le_bytes());
+    fields.extend_from_slice(&0x200u64.to_le_bytes());
+    let request = keystore::tests::request_with(1, &fields);
+    let verify = keystore::tests::frame(0x21, 22, request.len());
+    ram.bytes[..request.len()].copy_from_slice(&request);
+    reply(&mut os, verify).unwrap();
+    assert_eq!(
+        dma(&mut os, &mut ram).unwrap(),
+        [Frame {
+            parameter: 0xf8,
+            ..keystore::failure(verify)
+        }]
+    );
+    assert!(
+        os.observations()
+            .iter()
+            .all(|line| !line.starts_with("SEP keystore: command 0x21"))
+    );
+}
+
+#[test]
 fn a_passcode_create_completes_by_dma_steps_alone_and_holds_later_requests() {
     // Nothing but the SEP's own DMA steps drives the derivation: no other
     // frame arrives until it is done, as when every other PE is idle.

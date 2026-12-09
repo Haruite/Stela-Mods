@@ -1,5 +1,7 @@
 //! FileVault volume keys: the AKS `fv` commands APFS creates and unlocks its
-//! encrypted volumes with, served with Stela-owned keys and blob formats.
+//! encrypted volumes with, serving Stela's own blobs and software-encrypted
+//! APFS volumes. A software volume can present its passphrase through an ACM
+//! context. The passphrase must still unwrap the record's KEK and VEK.
 //!
 //! **Wire.** 26A434 kernel file offsets. Each `_code_ipc_fv_*` codec sends
 //! variant 0, then its request fields, and reads its reply fields after the
@@ -76,8 +78,8 @@
 //! under a KEK, or both, with the VEK UUID and its KEK's UUID bound in.
 //! Setting user protection adds the user seal and keeps the system seal,
 //! which still mounts the volume at boot.
-//! The keybag handle and parameters do not change these keys; they are not
-//! interpreted. Commits keep no record against replaying an older wrapped
+//! The keybag handle and parameters do not change Stela's own keys.
+//! Commits keep no record against replaying an older wrapped
 //! key and retained unlock records do not outlive the sepOS start; each
 //! checks its key and reports that once. Loading class keys opens the VEK
 //! as an unwrap does, which checks the secret and KEK, and keeps the
@@ -91,15 +93,18 @@
 //! Other protection operations, the remaining `fv` commands
 //! and other types refuse. [`media`] serves the container media keys under
 //! the same root and inline engine.
-use super::super::Entropy;
+use super::super::{
+    Entropy,
+    credentials::{Handle, Link},
+};
 use super::Fields;
-use super::dictionary::{dictionary, number, tagged};
+use super::dictionary::{dictionary, number, octet_strings, tagged};
 use crate::Result;
 use crate::inline_key::{Engine, KEY_AREA_BYTES, KEY_BYTES, SEALED_BYTES, open, seal};
 use alloc::{string::String, vec::Vec};
 use hmac::{Hmac, Mac};
 use stela_contracts::refuse;
-use stela_crypto::Sha256;
+use stela_crypto::{Sha256, digest::Digest};
 use zeroize::Zeroizing;
 
 pub(super) const NEW_VEK: u8 = 0x40;
@@ -116,6 +121,9 @@ const WRAPPED_KEK: u32 = 2;
 const KEK_TYPE: u32 = 2;
 /// The type of a user's password verifier.
 const VERIFIER_TYPE: u32 = 0;
+/// AppleKeyStore's fv_init_cred_from_secret takes an external ACM form when
+/// the FileVault options include bit 2.
+const ACM_CREDENTIAL: u64 = 1 << 2;
 /// Protection operations.
 const SET_USER_PROTECTION: u32 = 3;
 const RELEASE_UNLOCK_RECORD: u32 = 11;
@@ -169,6 +177,11 @@ const NO_SIDP: &str =
 mod file_key;
 mod keychain;
 mod media;
+mod software;
+pub(super) use software::{
+    PASSPHRASE_REQUIRED, Pending as SoftwareUnlock, RECOVERY_PASSPHRASE_MISMATCH,
+    USER_PASSPHRASE_MISMATCH,
+};
 
 pub(super) fn recognizes(command: u8) -> bool {
     matches!(
@@ -186,6 +199,8 @@ pub(super) struct VolumeKeys {
     engine: Engine,
     /// The volumes whose class keys are loaded.
     class_keys: Vec<file_key::ClassKeys>,
+    /// Exact portable VEK envelopes already opened with the user's password.
+    software_volumes: Vec<([u8; UUID_BYTES], [u8; 32])>,
     /// Degraded answers already reported.
     reported: Vec<&'static str>,
 }
@@ -205,8 +220,78 @@ impl VolumeKeys {
             root: derive(machine_root, ROOT_DOMAIN, &[]),
             engine,
             class_keys: Vec::new(),
+            software_volumes: Vec::new(),
             reported: Vec::new(),
         })
+    }
+
+    pub(super) fn prepare_software_unlock(
+        variant: u32,
+        fields: &mut Fields<'_>,
+        link: &dyn Link,
+    ) -> Result<Option<SoftwareUnlock>> {
+        fields.lword()?;
+        let parameters = fields.blob()?;
+        let kind = fields.word()?;
+        let secret = fields.blob()?;
+        let kek = fields.blob()?;
+        let vek = fields.blob()?;
+        if !software::recognizes(vek) {
+            return Ok(None);
+        }
+        if !matches!(variant, 0 | 1) || kind != KEK_TYPE || !fields.blob()?.is_empty() {
+            return Err(refuse!(
+                "SEP software APFS unlock request has an unsupported shape"
+            ));
+        }
+        fields.end()?;
+        if secret.is_empty() {
+            return Err(PASSPHRASE_REQUIRED.into());
+        }
+        let mut options = 0;
+        if let Some((_, bytes)) = octet_strings(parameters)?
+            .into_iter()
+            .find(|(key, _)| *key == b"options")
+        {
+            let bytes = bytes
+                .try_into()
+                .map_err(|_| refuse!("SEP software APFS options do not contain a 64-bit value"))?;
+            options = u64::from_le_bytes(bytes);
+        }
+        let extracted;
+        let passphrase = if options & ACM_CREDENTIAL != 0 {
+            let context: &Handle = secret.try_into().map_err(|_| {
+                refuse!("SEP software APFS credential is not an ACM context handle")
+            })?;
+            extracted = link.filevault_passphrase(context)?;
+            extracted.as_slice()
+        } else {
+            secret
+        };
+        software::Pending::new(passphrase, kek, vek, variant).map(Some)
+    }
+
+    pub(super) fn resume_software(
+        &mut self,
+        pending: &mut SoftwareUnlock,
+    ) -> Option<Result<Vec<u8>>> {
+        let key = match pending.step()? {
+            Ok(key) => key,
+            Err(reason) => return Some(Err(reason)),
+        };
+        self.software_volumes
+            .retain(|(id, _)| id != &pending.volume);
+        self.software_volumes
+            .push((pending.volume, pending.identity));
+        let mut reply = Reply::default();
+        reply.blob(key.as_ref());
+        // The volume uses software XTS, including when the disk is attached
+        // through USB. APFS must initialize its cipher from a raw key.
+        reply.word(0);
+        if pending.variant == 1 {
+            reply.blob(&[]);
+        }
+        Some(Ok(reply.0))
     }
 
     /// Answer `command`'s `fields` with its reply fields. Degraded answers
@@ -326,6 +411,15 @@ impl VolumeKeys {
                         Vek::parse(third)?;
                         self.report(UNRECORDED_COMMIT, notes);
                     }
+                    REMOVE_VEK_STATE | UNLOAD_CLASS_KEYS
+                        if vek_only && software::recognizes(third) =>
+                    {
+                        let envelope = software::Envelope::parse(third)?;
+                        if envelope.is_kek() {
+                            return Err(refuse!("SEP software APFS class unload requires a VEK"));
+                        }
+                        self.software_volumes.retain(|(id, _)| id != &envelope.id);
+                    }
                     REMOVE_VEK_STATE | UNLOAD_CLASS_KEYS if vek_only => {
                         let volume = Vek::parse(third)?.volume();
                         self.class_keys.retain(|keys| keys.volume() != volume);
@@ -333,6 +427,13 @@ impl VolumeKeys {
                     COMMIT_KEK if kek_only => {
                         kek_uuid(second)?;
                         self.report(UNRECORDED_COMMIT, notes);
+                    }
+                    RETAIN_UNLOCK_RECORD | RELEASE_UNLOCK_RECORD
+                        if kek_only && software::recognizes(second) =>
+                    {
+                        if !software::Envelope::parse(second)?.is_kek() {
+                            return Err(refuse!("SEP software APFS unlock record is not a KEK"));
+                        }
                     }
                     RETAIN_UNLOCK_RECORD if kek_only => {
                         kek_uuid(second)?;
@@ -344,6 +445,19 @@ impl VolumeKeys {
                     SIDP_STATUS if no_input => {
                         output = sidp_status();
                         self.report(NO_SIDP, notes);
+                    }
+                    LOAD_CLASS_KEYS
+                        if value & !SEALED_SYSTEM == 0 && software::recognizes(third) =>
+                    {
+                        let envelope = software::Envelope::parse(third)?;
+                        let identity: [u8; 32] = Sha256::digest(third).into();
+                        if envelope.is_kek()
+                            || !self.software_volumes.contains(&(envelope.id, identity))
+                        {
+                            return Err(refuse!("SEP software APFS VEK has not been unlocked"));
+                        }
+                        // This portable format has one already-returned volume
+                        // key. It does not use SEP per-file protection classes.
                     }
                     LOAD_CLASS_KEYS if value & !SEALED_SYSTEM == 0 => {
                         let vek = self.open_vek(third, first, second)?;
@@ -368,7 +482,15 @@ impl VolumeKeys {
             GET_BLOB_STATE => {
                 let wrapped = fields.blob()?;
                 fields.end()?;
-                let state = if wrapped.starts_with(&KEK_MAGIC) {
+                let state = if software::recognizes(wrapped) {
+                    let envelope = software::Envelope::parse(wrapped)?;
+                    let (kind, protection) = if envelope.is_kek() {
+                        (WRAPPED_KEK, 0)
+                    } else {
+                        (WRAPPED_VEK, USER_PROTECTED)
+                    };
+                    blob_state(kind, &envelope.id, &[0; UUID_BYTES], protection)
+                } else if wrapped.starts_with(&KEK_MAGIC) {
                     // Stela stores password verifiers in the same format
                     // as KEKs. A metadata query never opens the user's seal.
                     let uuid = kek_uuid(wrapped)?;

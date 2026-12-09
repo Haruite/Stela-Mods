@@ -62,6 +62,9 @@ pub struct Handoff {
     /// The partition holding the USB's boot log the loader keeps
     /// (`log_file`), which the engine writes on to.
     pub log_partition: Option<[u8; 16]>,
+    /// The GPT partition in the loaded image's device path, even when
+    /// the boot log could not be opened.
+    pub boot_partition: Option<[u8; 16]>,
     /// Where the firmware found the disk Stela started from
     /// (`pci_io::disk_location`), as text, for the account a failed disk
     /// search gives.

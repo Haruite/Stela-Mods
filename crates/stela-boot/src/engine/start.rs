@@ -3143,6 +3143,8 @@ fn start_devices(
     let mut host_usb = None;
     let mut host_bluetooth: Option<bluetooth::HostBluetooth> = None;
     let mut host_audio: Option<audio::HostAudio> = None;
+    let boot_partition = handoff.boot_partition.map(Guid);
+    let share_boot_partitions = options.boot_disk_partitions && boot_partition.is_some();
     let (services, medium, preboot, host_input, host_network, usb_disks, guest_network, host_disks) =
         if targets.is_empty()
             && options.install_source.is_none()
@@ -3151,6 +3153,7 @@ fn start_devices(
             && !wants_network
             && options.usb_storage.is_empty()
             && !options.external_disks
+            && !share_boot_partitions
             && !options.guest_network
             && translation_store.is_none()
             && fdr_partition.is_none()
@@ -3200,10 +3203,12 @@ fn start_devices(
             let owned_usb = options.usb_storage.clone();
             let owned_wifi = wifi_network(handoff, options);
             let owned_writes = disk_writes(handoff);
-            let external = options.external_disks.then(|| {
-                stela_soc::machine::UsbCables::disk_ports(options.guest_network, options.input)
-                    .saturating_sub(owned_usb.len())
-            });
+            let external = options.external_disks;
+            let usb_ports = stela_soc::machine::UsbCables::disk_ports(
+                options.guest_network,
+                options.input,
+                options.input && !options.restore && options.install.is_none(),
+            );
             let root = handoff.root;
             let heap = handoff.heap.physical..handoff.heap.physical + handoff.heap.bytes;
             let tsc_hz = handoff.tsc_hz;
@@ -3249,6 +3254,9 @@ fn start_devices(
                             usb_disks: &owned_usb,
                             wifi: owned_wifi.as_ref(),
                             external,
+                            usb_ports,
+                            boot_partition,
+                            share_boot_partitions,
                             boot_disk: boot_disk.as_deref(),
                             device_skips,
                             device_needs,

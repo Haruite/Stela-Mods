@@ -214,7 +214,15 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn formatted(serial: &str, partitions: &[Partition]) -> RamDisk {
-        let mut disk = RamDisk::new(serial, 256, 512);
+        formatted_with_block_size(serial, partitions, 512)
+    }
+
+    pub(crate) fn formatted_with_block_size(
+        serial: &str,
+        partitions: &[Partition],
+        block_size: u32,
+    ) -> RamDisk {
+        let mut disk = RamDisk::new(serial, 256, block_size);
         let table = Table {
             disk_guid: "11111111-2222-3333-4444-555555555555".parse().unwrap(),
             slots: Default::default(),

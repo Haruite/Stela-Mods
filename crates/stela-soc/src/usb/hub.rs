@@ -52,8 +52,8 @@ use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt::Write;
 use stela_contracts::refuse;
 
-/// The most ports one status-change byte reports.
-pub const MAX_PORTS: usize = 7;
+/// The most downstream ports an xHCI route string's four-bit field can name.
+pub const MAX_PORTS: usize = 15;
 const STATUS_ENDPOINT: u8 = 0x81;
 const HUB_DESCRIPTOR: u8 = 0x29;
 /// Individual port power switching, individual over-current protection,
@@ -106,6 +106,11 @@ const fn bit(feature: u16) -> u16 {
     1 << feature
 }
 
+/// The hub's own bit and one bit per downstream port.
+const fn bitmap_bytes(ports: usize) -> usize {
+    (ports + 1).div_ceil(8)
+}
+
 /// The functions on a hub's downstream ports, by zero-based port index.
 pub trait Ports {
     fn count(&self) -> usize;
@@ -150,7 +155,7 @@ pub struct Hub<P: Ports> {
     pub ports: P,
 }
 
-fn descriptors(serial: &str) -> Descriptors {
+fn descriptors(serial: &str, ports: usize) -> Descriptors {
     let device = [
         18,
         DEVICE,
@@ -171,13 +176,14 @@ fn descriptors(serial: &str) -> Descriptors {
         3,
         1,
     ];
+    let packet_size = bitmap_bytes(ports) as u8;
     let configuration = |interval: u8| {
         control::configuration(
             1,
             0,
             &[
                 &[9, INTERFACE, 0, 0, 1, 9, 0, 0, 0],
-                &[7, ENDPOINT, STATUS_ENDPOINT, 3, 1, 0, interval],
+                &[7, ENDPOINT, STATUS_ENDPOINT, 3, packet_size, 0, interval],
             ],
         )
     };
@@ -208,13 +214,17 @@ fn descriptors(serial: &str) -> Descriptors {
 
 impl<P: Ports> Hub<P> {
     pub fn new(ports: P, serial: &str) -> Result<Self> {
-        if !(1..=MAX_PORTS).contains(&ports.count()) {
-            return Err(refuse!("a hub has one to seven downstream ports"));
+        let count = ports.count();
+        if !(1..=MAX_PORTS).contains(&count) {
+            return Err(refuse!(
+                "a hub must have 1 to {limit} downstream ports",
+                limit = MAX_PORTS
+            ));
         }
         Ok(Self {
-            control: Control::new(descriptors(serial)),
+            control: Control::new(descriptors(serial, count)),
             state: State {
-                ports: vec![Port::default(); ports.count()],
+                ports: vec![Port::default(); count],
                 halted: false,
                 tt_stopped: false,
             },
@@ -267,7 +277,7 @@ impl<P: Ports> Hub<P> {
     }
 
     /// The status change bitmap (11.12.4): bit 0 the hub, bit n port n.
-    fn changes(&self) -> u8 {
+    fn changes(&self) -> u16 {
         self.state
             .ports
             .iter()
@@ -401,19 +411,23 @@ impl<P: Ports> Requests for Context<'_, P> {
             (CLASS, RECIPIENT_DEVICE, GET_DESCRIPTOR, true)
                 if setup.value >> 8 == u16::from(HUB_DESCRIPTOR) && setup.value & 0xff == 0 =>
             {
-                let count = self.state.ports.len() as u8;
+                let count = self.state.ports.len();
+                let width = bitmap_bytes(count);
+                let length = 7 + 2 * width;
+                let mut descriptor = vec![0; length];
                 let [low, high] = CHARACTERISTICS.to_le_bytes();
-                Ok(Outcome::Data(vec![
-                    9,
+                descriptor[..7].copy_from_slice(&[
+                    length as u8,
                     HUB_DESCRIPTOR,
-                    count,
+                    count as u8,
                     low,
                     high,
                     POWER_ON_TO_GOOD,
                     CONTROLLER_CURRENT_MA,
-                    0,    // every port removable
-                    0xff, // PortPwrCtrlMask, all ones (11.23.2.1)
-                ]))
+                ]);
+                // Every port is removable; PortPwrCtrlMask is all ones.
+                descriptor[7 + width..].fill(0xff);
+                Ok(Outcome::Data(descriptor))
             }
             (CLASS, RECIPIENT_DEVICE, GET_STATUS, true) if setup.value == 0 => {
                 // Local power good, no over-current, no changes.
@@ -511,14 +525,16 @@ impl<P: Ports> BusPeer for Hub<P> {
                     return Ok(Reply::Stall);
                 }
                 self.detect();
-                match self.changes() {
-                    0 => Ok(Reply::Nak),
-                    bitmap if !data.is_empty() => {
-                        data[0] = bitmap;
-                        Ok(Reply::Ack(1))
-                    }
-                    _ => Err(refuse!("status change IN without a buffer")),
+                let bitmap = self.changes();
+                if bitmap == 0 {
+                    return Ok(Reply::Nak);
                 }
+                let width = bitmap_bytes(self.state.ports.len());
+                let buffer = data
+                    .get_mut(..width)
+                    .ok_or(refuse!("status change IN needs {width} bytes", width))?;
+                buffer.copy_from_slice(&bitmap.to_le_bytes()[..width]);
+                Ok(Reply::Ack(width))
             }
             _ => Ok(Reply::Stall),
         }
@@ -585,14 +601,14 @@ mod tests {
         }
     }
 
-    struct Two {
-        functions: [Probe; 2],
-        speeds: [Speed; 2],
-        attached: [bool; 2],
+    struct ProbePorts<const N: usize> {
+        functions: [Probe; N],
+        speeds: [Speed; N],
+        attached: [bool; N],
     }
-    impl Ports for Two {
+    impl<const N: usize> Ports for ProbePorts<N> {
         fn count(&self) -> usize {
-            2
+            N
         }
         fn speed(&self, port: usize) -> Speed {
             self.speeds[port]
@@ -608,16 +624,8 @@ mod tests {
         }
     }
 
-    fn configured() -> Hub<Two> {
-        let mut hub = Hub::new(
-            Two {
-                functions: Default::default(),
-                speeds: [Speed::Full, Speed::High],
-                attached: [true, true],
-            },
-            "HUB1",
-        )
-        .unwrap();
+    fn configured_with<P: Ports>(ports: P) -> Hub<P> {
+        let mut hub = Hub::new(ports, "HUB1").unwrap();
         let device = transfer(&mut hub, setup(0x80, GET_DESCRIPTOR, 0x100, 0, 18), &[]).unwrap();
         assert_eq!((device[4], device[5], device[6]), (9, 0, 1));
         transfer(&mut hub, setup(0, SET_ADDRESS, 3, 0, 0), &[]).unwrap();
@@ -629,7 +637,15 @@ mod tests {
         hub
     }
 
-    fn port_status(hub: &mut Hub<Two>, port: u16) -> (u16, u16) {
+    fn configured() -> Hub<ProbePorts<2>> {
+        configured_with(ProbePorts {
+            functions: Default::default(),
+            speeds: [Speed::Full, Speed::High],
+            attached: [true, true],
+        })
+    }
+
+    fn port_status<P: Ports>(hub: &mut Hub<P>, port: u16) -> (u16, u16) {
         let bytes = transfer(hub, setup(0xa3, GET_STATUS, 0, port, 4), &[]).unwrap();
         (
             u16::from_le_bytes([bytes[0], bytes[1]]),
@@ -637,7 +653,7 @@ mod tests {
         )
     }
 
-    fn status_change(hub: &mut Hub<Two>) -> Reply {
+    fn status_change(hub: &mut Hub<ProbePorts<2>>) -> Reply {
         let mut byte = [0u8; 1];
         let reply = hub.packet(STATUS_ENDPOINT, Token::In, &mut byte).unwrap();
         if let Reply::Ack(1) = reply {
@@ -661,6 +677,55 @@ mod tests {
             transfer(&mut hub, setup(0xa0, GET_STATUS, 0, 0, 4), &[]).unwrap(),
             [0; 4]
         );
+    }
+
+    #[test]
+    fn ports_above_seven_are_reported_and_can_be_routed() {
+        let mut hub = configured_with(ProbePorts::<15> {
+            functions: Default::default(),
+            speeds: [Speed::High; 15],
+            attached: [true; 15],
+        });
+        let descriptor =
+            transfer(&mut hub, setup(0xa0, GET_DESCRIPTOR, 0x2900, 0, 71), &[]).unwrap();
+        assert_eq!(descriptor, [11, 0x29, 15, 0x89, 0, 5, 50, 0, 0, 0xff, 0xff]);
+        for value in [0x200, 0x700] {
+            let config =
+                transfer(&mut hub, setup(0x80, GET_DESCRIPTOR, value, 0, 255), &[]).unwrap();
+            assert_eq!(config[22..24], [2, 0]);
+        }
+
+        for port in [7, 8, 15] {
+            transfer(&mut hub, setup(0x23, SET_FEATURE, PORT_POWER, port, 0), &[]).unwrap();
+        }
+        assert_eq!(hub.ready_at(STATUS_ENDPOINT), Some(0));
+        let mut report = [0; 2];
+        assert_eq!(
+            hub.packet(STATUS_ENDPOINT, Token::In, &mut report).unwrap(),
+            Reply::Ack(2)
+        );
+        assert_eq!(report, [0x80, 0x81]);
+        assert!(
+            hub.packet(STATUS_ENDPOINT, Token::In, &mut report[..1])
+                .is_err()
+        );
+
+        for port in [7, 8, 15] {
+            transfer(
+                &mut hub,
+                setup(0x23, CLEAR_FEATURE, C_PORT_CONNECTION, port, 0),
+                &[],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            hub.packet(STATUS_ENDPOINT, Token::In, &mut report).unwrap(),
+            Reply::Nak
+        );
+        transfer(&mut hub, setup(0x23, SET_FEATURE, PORT_RESET, 15, 0), &[]).unwrap();
+        assert_eq!(port_status(&mut hub, 15), (0x0503, 0x0010));
+        assert_eq!(hub.ports.functions[14].resets, 1);
+        assert!(crate::usb::route(&mut hub, 15).is_some());
     }
 
     #[test]
@@ -747,7 +812,7 @@ mod tests {
 
     /// Both ports powered, connected and reset; port 1 full speed, port 2
     /// high speed.
-    fn enabled() -> Hub<Two> {
+    fn enabled() -> Hub<ProbePorts<2>> {
         let mut hub = configured();
         for port in 1..=2 {
             transfer(&mut hub, setup(0x23, SET_FEATURE, PORT_POWER, port, 0), &[]).unwrap();

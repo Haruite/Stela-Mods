@@ -156,6 +156,24 @@ pub(crate) fn add_passphrase(handle: &Handle, passphrase: &[u8], scope: u32) -> 
     input
 }
 
+pub(crate) fn add_extractable_passphrase(
+    handle: &Handle,
+    passphrase: &[u8],
+    scope: u32,
+) -> Vec<u8> {
+    let mut input = handle.to_vec();
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&13u32.to_le_bytes());
+    header[0x1c..].copy_from_slice(&0x84u32.to_le_bytes());
+    input.extend_from_slice(&header);
+    input.extend_from_slice(&(passphrase.len() as u32).to_le_bytes());
+    let mut bytes = [0u8; 128];
+    bytes[..passphrase.len()].copy_from_slice(passphrase);
+    input.extend_from_slice(&bytes);
+    input.extend_from_slice(&scope.to_le_bytes());
+    input
+}
+
 fn type_and_scope(handle: &Handle, kind: u32, scope: u32) -> Vec<u8> {
     let mut input = handle.to_vec();
     input.extend_from_slice(&kind.to_le_bytes());
@@ -265,7 +283,9 @@ fn the_engines_initial_variables_read_as_it_sets_them() {
     let notes: Vec<_> = credentials.diagnostics().collect();
     assert_eq!(
         notes,
-        ["SEP credential manager: environment variable 75 needs its data provider, which is not modeled"]
+        [
+            "SEP credential manager: environment variable 75 needs its data provider, which is not modeled"
+        ]
     );
 }
 
@@ -278,7 +298,10 @@ fn context_pool_info_reports_limits_live_counts_and_creation_ages() {
     let variable = 69u32.to_le_bytes();
     let now = 61 * FREQUENCY_HZ;
     let encode = |words: [u16; 13]| {
-        words.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>()
+        words
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
     };
     assert_eq!(
         ask(&mut credentials, &mut entropy, 25, &variable),
@@ -286,14 +309,7 @@ fn context_pool_info_reports_limits_live_counts_and_creation_ages() {
     );
     let (status, oldest) = ask_at(&mut credentials, &mut entropy, 1, 2, &[0; 4], 0);
     assert_eq!(status, 0);
-    let (status, _) = ask_at(
-        &mut credentials,
-        &mut entropy,
-        52,
-        2,
-        &[0; 4],
-        FREQUENCY_HZ,
-    );
+    let (status, _) = ask_at(&mut credentials, &mut entropy, 52, 2, &[0; 4], FREQUENCY_HZ);
     assert_eq!(status, 0);
     assert_eq!(
         ask_at(&mut credentials, &mut entropy, 25, 2, &variable, now),
@@ -858,7 +874,7 @@ fn with_transport_v2(mut input: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn encrypted_passphrase_storage_is_scoped_and_does_not_approve_authentication() {
-    use context_data::{PASSPHRASE_SLOT, TRANSPORT_SEED};
+    use context_data::{CONFIGURATION_PASSPHRASE_SLOT, PASSPHRASE_SLOT, TRANSPORT_SEED};
 
     let mut credentials = Credentials::default();
     let mut entropy = counter();
@@ -912,6 +928,33 @@ fn encrypted_passphrase_storage_is_scoped_and_does_not_approve_authentication() 
         ),
         (0, Vec::new())
     );
+    let configuration_write = with_transport_v2(write_context_data(
+        &first,
+        CONFIGURATION_PASSPHRASE_SLOT,
+        &envelope,
+    ));
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 40, &configuration_write),
+        (0, Vec::new())
+    );
+    let configuration_read = with_transport_v2(read_context_data(
+        &first,
+        CONFIGURATION_PASSPHRASE_SLOT,
+        false,
+    ));
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &configuration_read),
+        (ACCESS_DENIED, Vec::new())
+    );
+    let expected_passphrase = credentials.passphrase(&first).unwrap();
+    assert_eq!(
+        credentials
+            .configuration_passphrase(&first)
+            .unwrap()
+            .as_slice(),
+        expected_passphrase.as_slice()
+    );
+    assert!(credentials.configuration_passphrase(&second).is_err());
     let mut changed = envelope.clone();
     *changed.last_mut().unwrap() ^= 1;
     assert_eq!(
@@ -1208,11 +1251,96 @@ fn no_client_adds_a_passcode_credential_or_reaches_the_global_set() {
     passcode[16 + 0x1c..16 + 0x20].copy_from_slice(&0x1cu32.to_le_bytes());
     refused(&mut credentials, 5, &passcode);
     refused(&mut credentials, 5, &add_passphrase(&handle, b"x", 2));
-    refused(&mut credentials, 4, &type_and_scope(&handle, 2, 2));
+    refused(
+        &mut credentials,
+        5,
+        &add_extractable_passphrase(&handle, b"x", 2),
+    );
     refused(&mut credentials, 9, &type_and_scope(&handle, 1, 3));
     let notes: Vec<_> = credentials.diagnostics().collect();
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].contains("credential type 1"), "{notes:?}");
+}
+
+#[test]
+fn passphrase_queries_use_the_callers_context_and_the_sep_clock() {
+    use crate::counter::FREQUENCY_HZ;
+    use context_data::{PASSPHRASE_SLOT, PROPERTY_TIMESTAMP};
+
+    let mut credentials = Credentials::default();
+    let mut entropy = counter();
+    let (first, _) = create(&mut credentials, &mut entropy);
+    let (second, _) = create(&mut credentials, &mut entropy);
+    let ticks_per_ms = FREQUENCY_HZ / 1000;
+    let property = PASSPHRASE_SLOT | u32::from(PROPERTY_TIMESTAMP) << 16;
+    let stamp = read_context_data(&first, property, false);
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &stamp),
+        (0, 0u64.to_le_bytes().to_vec())
+    );
+    let write = add_extractable_passphrase(&first, b"fixture", 1);
+    assert_eq!(
+        ask_at(
+            &mut credentials,
+            &mut entropy,
+            5,
+            2,
+            &write,
+            40 * ticks_per_ms
+        ),
+        (0, Vec::new())
+    );
+    for max_global_age in [0, 1, 30_000] {
+        for (handle, expected) in [(&first, 1u32), (&second, 0)] {
+            assert_eq!(
+                ask(
+                    &mut credentials,
+                    &mut entropy,
+                    4,
+                    &type_and_scope(handle, 13, max_global_age)
+                ),
+                (0, expected.to_le_bytes().to_vec())
+            );
+        }
+    }
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &stamp),
+        (0, 40u64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            41,
+            &read_context_data(&first, property, true)
+        ),
+        (0, 8u32.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        ask_at(
+            &mut credentials,
+            &mut entropy,
+            25,
+            2,
+            &71u32.to_le_bytes(),
+            65 * ticks_per_ms
+        ),
+        (0, 65u64.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        ask(
+            &mut credentials,
+            &mut entropy,
+            9,
+            &type_and_scope(&first, 13, 1)
+        ),
+        (0, Vec::new())
+    );
+    assert!(credentials.passphrase(&first).is_err());
+    assert_eq!(
+        ask(&mut credentials, &mut entropy, 41, &stamp),
+        (0, 0u64.to_le_bytes().to_vec())
+    );
 }
 
 #[test]

@@ -254,9 +254,10 @@ impl Firmware for SepFirmware {
             .as_ref()
             .ok_or(refuse!("sepOS activated twice"))?
             .clone();
-        let (store, _) = state::open(location, self.ecid, self.rom.entropy())?;
+        let (store, _) = state::open(location.clone(), self.ecid, self.rom.entropy())?;
         let os = SepOs::new(self.security)
             .with_services(store, self.observe, self.kexts)?
+            .with_lock_screen_store(state::lock_screen_store(&location))
             .with_volume_keys(self.inline.clone(), self.rom.entropy())?
             .with_recovery_policy_nonce(self.recovery_policy_nonce.take())
             .with_booted_manifest(

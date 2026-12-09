@@ -40,10 +40,11 @@
 //! against a wrong passcode at the login window, not against someone who
 //! reads the disk; [`AT_REST`] says so once per boot.
 use super::super::credentials::{HANDLE_BYTES, Handle, Link};
-use super::Fields;
+use super::super::store::Backend;
+use super::{Fields, configuration};
 use crate::Result;
 use crate::inline_key::{KEY_BYTES, SEALED_BYTES, open, seal};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec::Vec};
 use hmac::{Hmac, Mac};
 use stela_contracts::refuse;
 use stela_crypto::Sha256;
@@ -54,6 +55,10 @@ pub(super) const COPY: u8 = 2;
 pub(super) const LOAD: u8 = 3;
 pub(super) const UNLOAD: u8 = 5;
 pub(super) const UUID: u8 = 6;
+/// AppleKeyStore selector 30, `_code_ipc_set_configuration` (26B123
+/// 0xfffffe0009c5bb58). Variant 0 sends a session, handle, permissions
+/// and a configuration dictionary. The reply carries flags and a deadline.
+pub(super) const SET_CONFIGURATION: u8 = 0x24;
 /// `__ipc_change_lock_state_v1` (VA 0xfffffe0009d5c8f8): session, handle,
 /// operation, secret, then a u64 of flags; reply u32 and u64
 /// (`change_lock_state` VA 0xfffffe0009d28870 passes the u64 to
@@ -235,6 +240,7 @@ pub(super) fn recognizes(command: u8) -> bool {
             | DEVICE_STATE_TRANSITION
             | CHANGE_SECRET
             | VERIFY
+            | SET_CONFIGURATION
     )
 }
 
@@ -275,6 +281,10 @@ pub(super) enum Request<'a> {
         acm: &'a [u8],
         flags: u64,
     },
+    SetConfiguration {
+        handle: i32,
+        change: configuration::Change<'a>,
+    },
     Bind {
         handle: i32,
         special: i32,
@@ -304,7 +314,7 @@ impl<'a> Request<'a> {
         let expected = match command {
             CREATE => 4,
             COPY => 1,
-            LOAD | UNLOAD | UUID | DEVICE_STATE_TRANSITION => 0,
+            LOAD | UNLOAD | UUID | DEVICE_STATE_TRANSITION | SET_CONFIGURATION => 0,
             CHANGE_LOCK_STATE | MAKE_SYSTEM | VERIFY => 1,
             CHANGE_SECRET => 3,
             _ => {
@@ -367,6 +377,12 @@ impl<'a> Request<'a> {
                 acm: fields.blob()?,
                 flags: fields.lword()?,
             },
+            SET_CONFIGURATION => {
+                let handle = handle(fields)?;
+                let _permissions = fields.word()?;
+                let change = configuration::Change::parse(fields.blob()?)?;
+                Self::SetConfiguration { handle, change }
+            }
             // _code_ipc_make_system_keybag v1 (VA 0xfffffe0009d42b7c): u64,
             // u32, u32, blob, u64; no reply fields.
             MAKE_SYSTEM => Self::Bind {
@@ -419,7 +435,7 @@ pub(super) struct Derivation {
 }
 
 impl Derivation {
-    fn new(password: &[u8], salt: &[u8], iterations: u32) -> Self {
+    pub(super) fn new(password: &[u8], salt: &[u8], iterations: u32) -> Self {
         let mac = Hmac::<Sha256>::new_from_slice(password).expect("HMAC accepts any key length");
         let mut first = mac.clone();
         first.update(salt);
@@ -434,7 +450,7 @@ impl Derivation {
     }
 
     /// Run at most `slice` more iterations; true once all have run.
-    fn step(&mut self, slice: u32) -> bool {
+    pub(super) fn step(&mut self, slice: u32) -> bool {
         for _ in 0..slice.min(self.left) {
             let mut next = self.mac.clone();
             next.update(&*self.last);
@@ -447,7 +463,7 @@ impl Derivation {
         self.left == 0
     }
 
-    fn key(&self) -> &[u8; 32] {
+    pub(super) fn key(&self) -> &[u8; 32] {
         &self.sum
     }
 }
@@ -475,6 +491,11 @@ enum Then {
         handle: i32,
         uuid: [u8; UUID_BYTES],
         grant: Option<Handle>,
+    },
+    SetConfiguration {
+        handle: i32,
+        uuid: [u8; UUID_BYTES],
+        period: i64,
     },
     /// The old secret's KEK is derived: open the passcode seed with it, then
     /// derive the new secret's KEK over `salt`.
@@ -648,6 +669,7 @@ pub(super) struct Keybags {
     queued: Vec<String>,
     /// The ACM context the last successful verify grants PasscodeValidated.
     granted: Option<Handle>,
+    periods: configuration::Periods,
 }
 
 fn mac(key: &[u8; 32], parts: &[&[u8]]) -> Zeroizing<[u8; 32]> {
@@ -680,7 +702,20 @@ impl Keybags {
             reported: Vec::new(),
             queued: Vec::new(),
             granted: None,
+            periods: configuration::Periods::new(root),
         }
+    }
+
+    pub(super) fn attach_configuration_store(
+        &mut self,
+        backend: Result<Box<dyn Backend>>,
+    ) -> Result<()> {
+        self.periods.attach(backend)
+    }
+
+    pub(super) fn grace_period(&self, handle: i32) -> i64 {
+        self.find(handle)
+            .map_or(0, |bag| self.periods.get(&bag.header.uuid))
     }
 
     /// The ACM context a verify just completed for gains PasscodeValidated:
@@ -1055,6 +1090,31 @@ impl Keybags {
                     }),
                 })))
             }
+            Request::SetConfiguration { handle, change } => {
+                let secret = match change.secret {
+                    configuration::Secret::Password(bytes) => Zeroizing::new(bytes.to_vec()),
+                    configuration::Secret::Context(context) => {
+                        link.configuration_passphrase(&context)?
+                    }
+                };
+                let bag = self.find(handle)?;
+                let uuid = bag.header.uuid;
+                let then = Then::SetConfiguration {
+                    handle,
+                    uuid,
+                    period: change.period,
+                };
+                if !bag.header.has_passcode() {
+                    if !secret.is_empty() {
+                        return Err(BAD_PASSCODE.into());
+                    }
+                    return self.finish(then, None);
+                }
+                Ok(Outcome::Derive(Box::new(Pending {
+                    derivation: self.derivation(&bag.header, &secret),
+                    then: Some(then),
+                })))
+            }
             Request::ChangeSecret {
                 handle,
                 old,
@@ -1297,6 +1357,31 @@ impl Keybags {
                 self.granted = grant;
                 // No state change to notify.
                 Ok(Outcome::Reply(0u64.to_le_bytes().to_vec()))
+            }
+            Then::SetConfiguration {
+                handle,
+                uuid,
+                period,
+            } => {
+                let bag = self.find(handle)?;
+                if bag.header.uuid != uuid {
+                    return Err(refuse!(
+                        "SEP keybag changed during the configuration request"
+                    ));
+                }
+                if bag.header.has_passcode() {
+                    let kek =
+                        kek.ok_or(refuse!("SEP Lock Screen configuration has no derived KEK"))?;
+                    open(
+                        &self.passcode_key(&bag.header, Some(kek)),
+                        PASSCODE_DOMAIN,
+                        &bag.header.bytes(),
+                        &bag.passcode_sealed,
+                    )
+                    .map_err(|_| stela_contracts::Refusal::from(BAD_PASSCODE))?;
+                }
+                self.periods.set(uuid, period)?;
+                Ok(Outcome::Reply(vec![0; 16]))
             }
             Then::ChangeOld {
                 handle,

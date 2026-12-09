@@ -32,6 +32,7 @@ pub const INSTALL_SOURCE: &str = "--install-source";
 pub const VERIFY_ON_READ: &str = "--verify-on-read";
 pub const UPDATE_RESTORE: &str = mount_interface::UPDATE_RESTORE_OPTION;
 pub const EXTERNAL_DISKS: &str = "--external-disks";
+pub const NO_BOOT_DISK_PARTITIONS: &str = "--no-boot-disk-partitions";
 pub const NATIVE_CORES: &str = "--native-cores";
 pub const GUEST_PES: &str = "--guest-pes";
 /// The size a GPU's display is taken in (`--display-size WIDTHxHEIGHT`), in
@@ -318,6 +319,8 @@ pub struct System {
     /// Every other host disk the engine does not open itself is USB mass
     /// storage too, up to the hub's free ports (`--external-disks`).
     pub external_disks: bool,
+    /// Give the guest the boot disk's file-system partitions as USB disks.
+    pub boot_disk_partitions: bool,
     /// Give the guest a USB Ethernet adapter bridged to a host network
     /// adapter of its own (`--guest-network`).
     pub guest_network: bool,
@@ -411,6 +414,7 @@ impl Default for System {
             usb_storage: Vec::new(),
             usb4_approved: Vec::new(),
             external_disks: false,
+            boot_disk_partitions: true,
             guest_network: false,
             ssid: None,
             wifi_key: None,
@@ -828,6 +832,7 @@ impl fmt::Display for System {
             line.value(USB4_APPROVE, Some(uuid))?;
         }
         line.flag(EXTERNAL_DISKS, self.external_disks)?;
+        line.flag(NO_BOOT_DISK_PARTITIONS, !self.boot_disk_partitions)?;
         line.flag("--guest-network", self.guest_network)?;
         line.value(WIFI, self.ssid.as_deref().map(Ssid))?;
         line.value(

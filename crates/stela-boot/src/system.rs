@@ -323,6 +323,10 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
             volume.read(uefi::fs::PathBuf::from(path)).ok()
         })
         .unwrap_or_default();
+    let boot_partition = boot::open_protocol_exclusive::<LoadedImage>(boot::image_handle())
+        .ok()
+        .and_then(|image| image.device())
+        .and_then(crate::engine::translations::partition);
     let host_devices = system.storage.is_some()
         || system.preboot.is_some()
         || system.restore_source.is_some()
@@ -331,6 +335,8 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
         || system.network_check.is_some()
         || system.audio_check.is_some()
         || !system.usb_storage.is_empty()
+        || system.external_disks
+        || (system.boot_disk_partitions && boot_partition.is_some())
         || system.input
         || system.install.is_some()
         || system.guest_network;
@@ -426,6 +432,7 @@ fn inputs(options: &[u8], mut volume: FileSystem) -> Result<Inputs> {
         bundle_pes,
         storage,
         wifi_key,
+        boot_partition,
     })
 }
 
@@ -436,6 +443,7 @@ struct Inputs {
     bundle_pes: Option<usize>,
     storage: Option<stela_drivers::Handoff>,
     wifi_key: Vec<u8>,
+    boot_partition: Option<[u8; 16]>,
 }
 
 /// The firmware's runtime regions, and its `ResetSystem` service: zero when
@@ -795,6 +803,7 @@ fn load(
         bundle_pes,
         storage,
         wifi_key,
+        boot_partition,
     } = inputs;
     let text = core::str::from_utf8(&options).map_err(|_| refuse!("stela.cfg is not UTF-8"))?;
     let system = System::parse(text).map_err(stela_boot_core::options::Error::message)?;
@@ -1131,6 +1140,7 @@ fn load(
             host,
             host_bytes,
             log_partition: log.map(|guid| guid.0),
+            boot_partition,
             boot_disk,
             boot_disk_bytes,
             tsc_hz,

@@ -53,7 +53,8 @@
 //! keys. The failure answer is the status
 //! [`FAILURE`], Stela's choice of generic failure: the AP sign-extends
 //! 0xff to -1, then maps it to IOReturn 0xe00002bc (0x2d3a324, table
-//! 0x725990). No sepOS-specific authorization error is invented.
+//! 0x725990). A passphrase refusal uses -8, which maps to 0xe007c008.
+mod configuration;
 mod dictionary;
 mod keybag;
 mod reference_key;
@@ -68,7 +69,7 @@ use super::{
     transaction::{Answer, Payload, Refusal},
 };
 use crate::Result;
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use stela_contracts::refuse;
 use stela_crypto::Sha256;
 use stela_crypto::digest::Digest;
@@ -92,11 +93,23 @@ pub const FAILURE: u8 = 0xff;
 /// Whether `command`'s request can carry a passcode or another secret:
 /// create (0x01), change lock state (0x04), change secret (0x07), make
 /// system (0x0d), the escrow stash (0x13, 0x14), device state transition
-/// (0x18) and verify (0x21). Observation records only their lengths.
+/// (0x18), verify (0x21) and set configuration (0x24). Observation records
+/// only their lengths.
 pub fn carries_secret(command: u8) -> bool {
     matches!(
         command,
-        0x01 | 0x04 | 0x07 | 0x0d | 0x13 | 0x14 | 0x18 | 0x21
+        0x01 | 0x04
+            | 0x07
+            | 0x0d
+            | 0x13
+            | 0x14
+            | 0x18
+            | 0x21
+            | keybag::SET_CONFIGURATION
+            | volume_key::NEW_KEK
+            | volume_key::NEW_VEK
+            | volume_key::UNWRAP_VEK
+            | volume_key::SET_PROTECTION
     )
 }
 
@@ -113,6 +126,11 @@ pub const NULL_D_KEY: u8 = 0x0a;
 /// The reply is a blob, the DER dictionary `decode_extended_state`
 /// (0x2d5f570) reads.
 pub const GET_DEVICE_STATE: u8 = 0x19;
+/// AppleKeyStore user client selector 31 (`__ipc_get_configuration`):
+/// variant 0, a u64 session and u32 keybag handle, then a DER dictionary in
+/// the reply. libaks decodes the wire key `gp` as the numeric `GracePeriod`
+/// used by Lock Screen's `MKBDeviceGetGracePeriod`.
+const GET_CONFIGURATION: u8 = 0x23;
 /// `__ipc_client_terminate_v1` (0x2d59e14, codec 0x2d40e88): three u64s and
 /// a u32 in variant 1 and no reply fields. This SEP keeps nothing per client,
 /// so it acknowledges.
@@ -172,11 +190,23 @@ pub fn failure(frame: Frame) -> Frame {
     }
 }
 
-/// A keybag refusal's answer: a wrong passcode with
-/// [`keybag::BAD_PASSCODE_STATUS`], anything else with [`FAILURE`].
-fn keybag_refusal(frame: Frame, reason: stela_contracts::Refusal) -> Refusal {
+/// A supported credential check that asks for a password or rejects it.
+pub(super) fn is_passcode_rejection(reply: Frame) -> bool {
+    reply.service == ID && reply.parameter == keybag::BAD_PASSCODE_STATUS
+}
+
+/// Report a credential rejection separately from a failure to unwrap a
+/// volume key after its credential was accepted. APFS maps 0xe007c008 to
+/// EACCES (`_akserror_to_errno` in 26B123).
+fn request_refusal(frame: Frame, reason: stela_contracts::Refusal) -> Refusal {
     let mut answer = failure(frame);
-    if reason.what() == keybag::BAD_PASSCODE {
+    if matches!(
+        reason.what(),
+        keybag::BAD_PASSCODE
+            | volume_key::PASSPHRASE_REQUIRED
+            | volume_key::USER_PASSPHRASE_MISMATCH
+            | volume_key::RECOVERY_PASSPHRASE_MISMATCH
+    ) {
         answer.parameter = keybag::BAD_PASSCODE_STATUS;
     }
     Refusal::answered(reason, Answer::frame(answer))
@@ -214,7 +244,12 @@ pub struct KeyStore {
 struct Deferred {
     frame: Frame,
     prefix: Vec<u8>,
-    pending: alloc::boxed::Box<keybag::Pending>,
+    pending: Pending,
+}
+
+enum Pending {
+    Keybag(Box<keybag::Pending>),
+    SoftwareVolume(Box<volume_key::SoftwareUnlock>),
 }
 
 impl KeyStore {
@@ -223,6 +258,19 @@ impl KeyStore {
             keybags: Some(keybag::Keybags::new(&root)),
             system_keys: Some(system_key::SystemKeys::new(root)),
             ..Self::default()
+        }
+    }
+
+    pub(super) fn attach_configuration_store(
+        &mut self,
+        store: Result<Box<dyn super::store::Backend>>,
+    ) {
+        if let Some(bags) = &mut self.keybags
+            && let Err(reason) = bags.attach_configuration_store(store)
+        {
+            self.diagnostics.record(alloc::format!(
+                "SEP Lock Screen configuration store: {reason}"
+            ));
         }
     }
 
@@ -254,24 +302,31 @@ impl KeyStore {
         payload: &mut dyn Payload,
         link: &mut dyn Link,
     ) -> Option<Result<Frame, Refusal>> {
-        // A derivation is only ever started by the keybags.
-        let keybags = self.keybags.as_mut()?;
         let deferred = self.deferred.as_mut()?;
-        let done = keybags.step(&mut deferred.pending)?;
-        for line in keybags.drain() {
-            self.diagnostics.record(line);
-        }
+        let (done, granted) = match &mut deferred.pending {
+            Pending::Keybag(pending) => {
+                let keybags = self.keybags.as_mut()?;
+                let done = keybags.step(pending)?;
+                for line in keybags.drain() {
+                    self.diagnostics.record(line);
+                }
+                (done, keybags.take_grant())
+            }
+            Pending::SoftwareVolume(pending) => {
+                let done = self.volume_keys.as_mut()?.resume_software(pending)?;
+                (done, None)
+            }
+        };
         let deferred = self.deferred.take()?;
         let frame = deferred.frame;
         let refuse = |reason: stela_contracts::Refusal| {
             Refusal::answered(reason, Answer::frame(failure(frame)))
         };
-        let granted = keybags.take_grant();
         let result = done
-            .and_then(|fields| grant(granted, link).map(|()| fields))
-            .map_err(|reason| keybag_refusal(frame, reason))
+            .and_then(|fields| grant(granted, link).map(|()| Zeroizing::new(fields)))
+            .map_err(|reason| request_refusal(frame, reason))
             .and_then(|fields| {
-                let reply = reply_message(&deferred.prefix, &fields);
+                let reply = Zeroizing::new(reply_message(&deferred.prefix, &fields));
                 payload.output(&reply).map_err(refuse)?;
                 Ok(reply_frame(frame, &reply))
             });
@@ -316,6 +371,23 @@ impl KeyStore {
             (b"srcd", zero()),
             (b"ss", dictionary::number(state)),
         ]))
+    }
+
+    fn configuration(&self, variant: u32, fields: &mut Fields<'_>) -> Result<Vec<u8>> {
+        if variant != 0 {
+            return Err(refuse!("SEP keystore configuration variant is not modeled"));
+        }
+        let _session = fields.lword()?;
+        let handle = fields.word()? as i32;
+        fields.end()?;
+        let period = self
+            .keybags
+            .as_ref()
+            .map_or(0, |bags| bags.grace_period(handle));
+        Ok(dictionary::dictionary(&[(
+            b"gp",
+            dictionary::signed_number(period),
+        )]))
     }
 
     fn report_unmodeled_state(&mut self) {
@@ -420,6 +492,10 @@ impl KeyStore {
 
     fn note_refusal(&mut self, frame: Frame, refusal: Option<&Refusal>) {
         if let Some(refusal) = refusal
+            && !refusal
+                .answer
+                .as_ref()
+                .is_some_and(|answer| is_passcode_rejection(answer.frame))
             && frame.tag != system_key::PERFORM_OPERATION
             && !self.unimplemented.contains(&frame.tag)
             && !self.refused.contains(&frame.tag)
@@ -460,6 +536,7 @@ impl KeyStore {
                 | SET_ENVIRONMENT
                 | NULL_D_KEY
                 | GET_DEVICE_STATE
+                | GET_CONFIGURATION
                 | CLIENT_TERMINATE
                 | system_key::PERFORM_OPERATION
         ) && !keybag::recognizes(command)
@@ -509,6 +586,21 @@ impl KeyStore {
                 .volume_keys
                 .as_mut()
                 .ok_or_else(|| refuse(refuse!("SEP keystore requires provisioned volume keys")))?;
+            if command == volume_key::UNWRAP_VEK
+                && let Some(unlock) = volume_key::VolumeKeys::prepare_software_unlock(
+                    message.variant(),
+                    &mut message.fields(),
+                    &*link,
+                )
+                .map_err(|reason| request_refusal(frame, reason))?
+            {
+                self.deferred = Some(Deferred {
+                    frame,
+                    prefix: message.prefix().to_vec(),
+                    pending: Pending::SoftwareVolume(Box::new(unlock)),
+                });
+                return Ok(None);
+            }
             let diagnostics = &mut self.diagnostics;
             let reply_fields = keys
                 .request(
@@ -523,12 +615,16 @@ impl KeyStore {
             payload.output(&reply).map_err(refuse)?;
             return Ok(Some(reply_frame(frame, &reply)));
         }
-        if command == GET_DEVICE_STATE {
-            let state = self
-                .device_state(message.variant(), &mut fields)
-                .map_err(refuse)?;
-            let mut reply_fields = (state.len() as u32).to_le_bytes().to_vec();
-            reply_fields.extend_from_slice(&state);
+        if matches!(command, GET_DEVICE_STATE | GET_CONFIGURATION) {
+            let variant = message.variant();
+            let blob = if command == GET_CONFIGURATION {
+                self.configuration(variant, &mut fields)
+            } else {
+                self.device_state(variant, &mut fields)
+            }
+            .map_err(refuse)?;
+            let mut reply_fields = (blob.len() as u32).to_le_bytes().to_vec();
+            reply_fields.extend_from_slice(&blob);
             reply_fields.resize(reply_fields.len().next_multiple_of(4), 0);
             let reply = message.reply(&reply_fields);
             payload.output(&reply).map_err(refuse)?;
@@ -565,14 +661,14 @@ impl KeyStore {
                     &*link,
                     &mut |note| diagnostics.record(note),
                 )
-                .map_err(|reason| keybag_refusal(frame, reason))?;
+                .map_err(|reason| request_refusal(frame, reason))?;
             for line in keybags.drain() {
                 self.diagnostics.record(line);
             }
             return match outcome {
                 keybag::Outcome::Reply(reply_fields) => {
                     grant(keybags.take_grant(), link)
-                        .map_err(|reason| keybag_refusal(frame, reason))?;
+                        .map_err(|reason| request_refusal(frame, reason))?;
                     let reply = message.reply(&reply_fields);
                     payload.output(&reply).map_err(refuse)?;
                     Ok(Some(reply_frame(frame, &reply)))
@@ -581,7 +677,7 @@ impl KeyStore {
                     self.deferred = Some(Deferred {
                         frame,
                         prefix: message.prefix().to_vec(),
-                        pending,
+                        pending: Pending::Keybag(pending),
                     });
                     Ok(None)
                 }

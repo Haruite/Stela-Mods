@@ -384,8 +384,7 @@ impl UsbPort {
 /// What the native hub carries besides the keyboard and pointer.
 #[derive(Default)]
 pub struct UsbCables {
-    /// Host disks, each a USB mass storage device (at most five with a
-    /// network adapter, six without).
+    /// Host disks, each a USB mass storage device on an available port.
     pub disks: Vec<Box<dyn BlockDevice>>,
     /// A USB Ethernet adapter with this station address.
     pub network: Option<Mac>,
@@ -406,17 +405,15 @@ pub enum UsbBluetooth {
 }
 
 impl UsbCables {
-    /// The disks the hub has ports for beside the keyboard and pointer and,
-    /// with `network` and `bluetooth`, the Ethernet adapter and Bluetooth
-    /// controller.
-    pub const fn disk_ports(network: bool, bluetooth: bool) -> usize {
-        hub::MAX_PORTS - 1 - network as usize - bluetooth as usize
+    /// The disk ports after allowing for input and the other USB devices.
+    pub const fn disk_ports(network: bool, bluetooth: bool, audio: bool) -> usize {
+        hub::MAX_PORTS - 1 - network as usize - bluetooth as usize - audio as usize
     }
 }
 
 /// The functions on the native hub's ports: the keyboard and pointer on
-/// port 1, then the Ethernet adapter and Bluetooth controller when there are
-/// any, then one mass storage device per host disk.
+/// port 1, then any Ethernet, Bluetooth and audio devices, then one mass
+/// storage device per host disk.
 struct Attachments {
     input: Peripheral,
     network: Option<Ecm>,

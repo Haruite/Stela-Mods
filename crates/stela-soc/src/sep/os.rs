@@ -143,6 +143,13 @@ impl SepOs {
         Ok(self)
     }
 
+    pub(super) fn with_lock_screen_store(mut self, store: Result<Box<dyn Backend>>) -> Self {
+        if let Some(services) = self.services.as_mut() {
+            services.keystore.attach_configuration_store(store);
+        }
+        self
+    }
+
     /// Serve FileVault volume keys, with this start's inline wrapping key,
     /// drawn from `entropy`, in `engine`, which ANS shares.
     pub fn with_volume_keys(
@@ -327,7 +334,13 @@ impl SepOs {
                     (answer.output.is_empty() || payload.output(&answer.output).is_ok())
                         .then_some(answer.frame)
                 });
-                (answer, Err(refusal.reason))
+                // A rejected password is a completed request with a status for the guest.
+                let outcome = if answer.is_some_and(keystore::is_passcode_rejection) {
+                    Ok(())
+                } else {
+                    Err(refusal.reason)
+                };
+                (answer, outcome)
             }
         };
         if let Some(journal) = self.observe.as_mut()

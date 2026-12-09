@@ -17,6 +17,7 @@
 pub mod acpi;
 pub mod board_flash;
 pub mod boot_log;
+pub mod boot_partitions;
 pub mod device_starts;
 pub mod disk_plan;
 pub mod disk_writes;

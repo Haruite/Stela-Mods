@@ -715,7 +715,7 @@ fn a_null_d_key_request_is_acknowledged_with_the_variant_alone() {
 }
 
 /// A request of `variant` with `fields` after its variant word.
-fn request_with(variant: u32, fields: &[u8]) -> Vec<u8> {
+pub(crate) fn request_with(variant: u32, fields: &[u8]) -> Vec<u8> {
     let mut request = message(2, 0, 1, &[]);
     let body = Message::parse(&request).unwrap().body;
     request.truncate(body);
@@ -766,6 +766,223 @@ fn device_state_says_unlocked_without_a_passcode_in_both_variants() {
         unknown,
     );
     assert!(reply.is_err());
+}
+
+#[test]
+fn configuration_returns_numeric_gp_for_libaks() {
+    let mut keystore = KeyStore::default();
+    let mut body = 1u64.to_le_bytes().to_vec();
+    body.extend_from_slice(&u32::MAX.to_le_bytes());
+    let request = request_with(0, &body);
+    let (reply, output) = ask(
+        &mut keystore,
+        frame(GET_CONFIGURATION, 3, request.len()),
+        request,
+    );
+    assert_eq!(reply.unwrap().tag, GET_CONFIGURATION | REPLY);
+    let parsed = Message::parse(&output).unwrap();
+    let mut fields = parsed.fields();
+    assert_eq!(
+        fields.blob().unwrap(),
+        b"\x31\x09\x30\x07\x0c\x02gp\x02\x01\x00"
+    );
+    fields.end().unwrap();
+
+    for (variant, body) in [(0, &body[..8]), (1, body.as_slice())] {
+        let request = request_with(variant, body);
+        let (reply, output) = ask(
+            &mut keystore,
+            frame(GET_CONFIGURATION, 4, request.len()),
+            request,
+        );
+        assert!(reply.is_err());
+        assert!(output.is_empty());
+    }
+}
+
+#[test]
+fn portable_apfs_envelope_requires_a_valid_password_and_installs_a_raw_xts_key() {
+    use crate::sep::credentials::{Credentials, tests as acm};
+
+    // Synthetic APFS software-key envelopes with AES-KW and PBKDF2 values
+    // produced independently with OpenSSL. No on-disk or user key material.
+    // The last byte takes this binary passphrase past HMAC's block size,
+    // so dropping it would silently derive the wrong key.
+    let mut passphrase = [b'b'; 65];
+    passphrase[64] = 0;
+    let kek = hex::decode(concat!(
+        "30819080010081203dc0255cb82a4ef86a43652ce52cf9a75c3bd1b167d8a2d5",
+        "5e11f820ff18b0c582080001020304050607a35f800100811022222222222222",
+        "222222222222222222820800000000020089098328aecc7f5aa33f67b77b11f9",
+        "d40bd78bb504f82fddc4b99d03e8c2c16e75a35a8e9b187e9146a526a6840210",
+        "018510101112131415161718191a1b1c1d1e1f"
+    ))
+    .unwrap();
+    let vek = hex::decode(concat!(
+        "307a8001008120de3b3f00c782c379b0d7aa7011a52302ce80c25d11291d0fd7",
+        "d90f311c59767f82080001020304050607a34980010081101111111111111111",
+        "11111111111111118208000000000000000083284114ff4d8833ffe4d0bf8071",
+        "9e04c3c154e90f7b241ffd8bb44e4df5023461355e58828664a794a5"
+    ))
+    .unwrap();
+    // The same VEK wrapped by a different KEK, with a valid envelope checksum.
+    let mismatched_vek = hex::decode(concat!(
+        "307a8001008120a9a69641a23a8077f4f7c0721db1ae367ae616fb9937b64fecd",
+        "1b7e704dfbffb82080001020304050607a34980010081101111111111111111",
+        "1111111111111111820800000000000000008328c7d9e859114822099605265",
+        "caf4bcecd390701159c954e138d09a5d5a7bebc504c92d1e80ce026fa"
+    ))
+    .unwrap();
+    let expected = b"0123456789:;<=>?@ABCDEFGHIJKLMNO";
+    let mut entropy = |bytes: &mut [u8]| {
+        bytes.fill(0x74);
+        Ok(())
+    };
+    let mut keystore = KeyStore::with_system_keys(Zeroizing::new([7; 32]))
+        .with_volume_keys(&[7; 32], crate::inline_key::Engine::default(), &mut entropy)
+        .unwrap();
+    let push_blob = |body: &mut Vec<u8>, bytes: &[u8]| {
+        body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        body.extend_from_slice(bytes);
+        body.resize(body.len().next_multiple_of(4), 0);
+    };
+    let request = |variant, parameters: &[u8], secret: &[u8], wrapped: &[u8]| {
+        let mut body = [0; 8].to_vec(); // keybag handle
+        push_blob(&mut body, parameters);
+        body.extend_from_slice(&2u32.to_le_bytes()); // FileVault volume key
+        for bytes in [secret, kek.as_slice(), wrapped, &[]] {
+            push_blob(&mut body, bytes);
+        }
+        request_with(variant, &body)
+    };
+    let unlock = |keystore: &mut KeyStore, secret, wrapped| {
+        let input = request(1, &[], secret, wrapped);
+        ask(
+            keystore,
+            frame(volume_key::UNWRAP_VEK, 4, input.len()),
+            input,
+        )
+    };
+    let protection = |keystore: &mut KeyStore, operation: u32| {
+        let mut body = [0; 12].to_vec();
+        body.extend_from_slice(&operation.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        for bytes in [&[][..], &[], &vek] {
+            push_blob(&mut body, bytes);
+        }
+        let input = request_with(0, &body);
+        ask(
+            keystore,
+            frame(volume_key::SET_PROTECTION, 3, input.len()),
+            input,
+        )
+        .0
+    };
+    assert!(protection(&mut keystore, 18).is_err());
+    for (secret, reason) in [
+        (&b""[..], volume_key::PASSPHRASE_REQUIRED),
+        (&passphrase[..64], volume_key::USER_PASSPHRASE_MISMATCH),
+    ] {
+        let (reply, output) = unlock(&mut keystore, secret, &vek);
+        let refusal = reply.unwrap_err();
+        assert_eq!(refusal.reason.what(), reason);
+        assert_eq!(
+            refusal.answer.unwrap().frame.parameter,
+            keybag::BAD_PASSCODE_STATUS
+        );
+        assert!(output.is_empty());
+    }
+    let (reply, output) = unlock(&mut keystore, &passphrase, &mismatched_vek);
+    let refusal = reply.unwrap_err();
+    assert_eq!(
+        refusal.reason.what(),
+        "SEP software APFS user key was verified but could not unwrap the volume key"
+    );
+    assert_eq!(refusal.answer.unwrap().frame.parameter, FAILURE);
+    assert!(output.is_empty());
+
+    let mut changed = vek.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(unlock(&mut keystore, &passphrase, &changed).0.is_err());
+
+    let (reply, output) = unlock(&mut keystore, &passphrase, &vek);
+    assert_eq!(reply.unwrap().parameter, 0);
+    let message = Message::parse(&output).unwrap();
+    let mut fields = message.fields();
+    assert_eq!(fields.blob().unwrap(), expected);
+    assert_eq!(fields.word().unwrap(), 0); // APFS software XTS key
+    assert!(fields.blob().unwrap().is_empty()); // variant 1 auxiliary data
+    fields.end().unwrap();
+    assert!(protection(&mut keystore, 18).is_ok());
+    assert!(protection(&mut keystore, 19).is_ok());
+    assert!(protection(&mut keystore, 18).is_err());
+
+    // The version-0 request sent by APFS carries an ACM external form in
+    // the secret field when options bit 2 is set.
+    let parameters = dictionary::dictionary(&[
+        (b"kc", dictionary::tagged(4, &0u32.to_le_bytes())),
+        (b"options", dictionary::tagged(4, &4u64.to_le_bytes())),
+    ]);
+    let mut credentials = Credentials::default();
+    let mut entropy = acm::counter();
+    let (extractable, _) = acm::create(&mut credentials, &mut entropy);
+    let (slot5, _) = acm::create(&mut credentials, &mut entropy);
+    let invoke = |keystore: &mut KeyStore, credentials: &mut Credentials, context| {
+        let input = request(0, &parameters, context, &vek);
+        let sent = frame(volume_key::UNWRAP_VEK, 5, input.len());
+        let mut buffers = Buffers {
+            input,
+            output: Vec::new(),
+        };
+        let reply = keystore.request_linked(
+            sent,
+            &mut buffers,
+            &mut |_: &mut [u8]| Err(refuse!("test entropy unavailable")),
+            credentials,
+        );
+        (reply, buffers.output)
+    };
+    let (reply, output) = invoke(&mut keystore, &mut credentials, &extractable);
+    assert!(reply.is_err());
+    assert!(output.is_empty());
+
+    let credential = acm::add_extractable_passphrase(&extractable, &passphrase, 1);
+    assert_eq!(
+        acm::ask(&mut credentials, &mut entropy, 5, &credential).0,
+        0
+    );
+    let (reply, output) = invoke(&mut keystore, &mut credentials, &extractable);
+    assert!(reply.is_err()); // The context still has no external form.
+    assert!(output.is_empty());
+
+    for context in [&extractable, &slot5] {
+        assert_eq!(acm::ask(&mut credentials, &mut entropy, 19, context).0, 0);
+    }
+    let (reply, output) = invoke(&mut keystore, &mut credentials, &slot5);
+    assert!(reply.is_err()); // The other context cannot use the first one's password.
+    assert!(output.is_empty());
+    let credential = acm::write_context_data(&slot5, 5, &passphrase);
+    assert_eq!(
+        acm::ask(&mut credentials, &mut entropy, 40, &credential).0,
+        0
+    );
+    for context in [&extractable, &slot5] {
+        let (reply, output) = invoke(&mut keystore, &mut credentials, context);
+        assert_eq!(reply.unwrap().parameter, 0);
+        let message = Message::parse(&output).unwrap();
+        assert_eq!(message.variant(), 0);
+        let mut fields = message.fields();
+        assert_eq!(fields.blob().unwrap(), expected);
+        assert_eq!(fields.word().unwrap(), 0);
+        fields.end().unwrap();
+    }
+    assert_eq!(
+        acm::ask(&mut credentials, &mut entropy, 2, &extractable).0,
+        0
+    );
+    let (reply, output) = invoke(&mut keystore, &mut credentials, &extractable);
+    assert!(reply.is_err());
+    assert!(output.is_empty());
 }
 
 #[test]

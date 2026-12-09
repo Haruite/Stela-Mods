@@ -83,16 +83,18 @@ GPT partition GUID for `--target`. The ESP type is
 `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`. The Stela region type is
 `09137F55-F9C2-4DE6-B5DE-5A68DF821BDC`.
 
-**Windows** — open PowerShell as administrator. Use the listed `Guid` values.
-Replace the sample disk and partition numbers and the USB drive letter.
-Check the preview before running the last line.
+**Windows** — open PowerShell as administrator. Enter the listed partition
+`Guid` values and the source USB drive path, such as `F:\`. Check the preview
+before running the last line.
 
 ```powershell
-Get-Partition | Format-Table DiskNumber, PartitionNumber, DriveLetter, GptType, Guid
-$esp = (Get-Partition -DiskNumber 3 -PartitionNumber 5).Guid
-$stela = (Get-Partition -DiskNumber 3 -PartitionNumber 6).Guid
-.\stela.exe install-efi F:\ --esp $esp --target $stela --dry-run
-.\stela.exe install-efi F:\ --esp $esp --target $stela
+Get-Disk | Format-Table Number, FriendlyName, Size
+Get-Partition | Format-List DiskNumber, PartitionNumber, DriveLetter, GptType, Guid
+$esp = Read-Host 'EFI system partition GUID'
+$stela = Read-Host 'Stela region GUID'
+$usb = Read-Host 'Stela USB drive path'
+.\stela.exe install-efi $usb --esp $esp --target $stela --dry-run
+.\stela.exe install-efi $usb --esp $esp --target $stela
 ```
 
 **Linux** — use the listed `PARTUUID` values. Replace the sample ESP, Stela

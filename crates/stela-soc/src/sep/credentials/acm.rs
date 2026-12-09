@@ -29,15 +29,18 @@
 //! [`environment`]; Lockdown Mode (41), which lives in the persistent
 //! locker, reads as off.
 //!
-//! **Model.** Only PassphraseEntered is added from the AP: PasscodeValidated
-//! comes from the keystore's verify ([`Link::passcode_validated`]), so no
-//! client can claim a passcode it did not give. The global set, other
+//! **Model.** The AP can submit PassphraseEntered and PassphraseExtractable.
+//! Only the keystore's verify ([`Link::passcode_validated`]) grants
+//! PasscodeValidated. The global set has no credentials. Other
 //! credential types, credential lifetimes beyond their context, usage
 //! counts and ACL parameters are not modeled; each is named once when a
 //! request needs it.
 use super::super::Entropy;
 use super::super::observe::Journal;
-use super::context_data::{self, Access, Operation, PASSPHRASE_SLOT, Parameters, TRANSPORT_SEED};
+use super::context_data::{
+    self, Access, CONFIGURATION_PASSPHRASE_SLOT, Operation, PASSPHRASE_SLOT, PROPERTY_TIMESTAMP,
+    Parameters, TRANSPORT_SEED,
+};
 use super::environment::{Refused, Variables};
 use super::policy;
 use crate::{Result, counter::FREQUENCY_HZ};
@@ -109,6 +112,8 @@ const SETS: usize = 0x100;
 const NON_AUTO_DISPOSABLE_SETS: usize = 0xc0;
 /// Read-only provider registered by InitCredentialEngine (26B123 +0x22c).
 const CONTEXT_POOL_INFO: u32 = 69;
+/// `DataProvider_SEPTimeSinceBootInMs` (26B123 0xfffffe000924fbd0).
+const TIME_SINCE_BOOT_MS: u32 = 71;
 /// Age thresholds in CredSetPool_CollectStats, oldest bucket first.
 const CONTEXT_AGE_THRESHOLDS_MS: [u64; 7] = [
     604_801_000,
@@ -128,8 +133,11 @@ const CREDENTIALS_PER_SET: usize = 16;
 
 pub(super) const PASSCODE_VALIDATED: u32 = 1;
 const PASSPHRASE_ENTERED: u32 = 2;
+/// `_addCredential` and `_containsCredentialType` store and query this type
+/// through the context's passphrase slot (26B123 0xfffffe000921de54 and
+/// 0xfffffe000921f8d4).
+const PASSPHRASE_EXTRACTABLE: u32 = 13;
 const CREDENTIAL_HEADER: usize = 0x20;
-const PASSPHRASE_DATA: usize = 0x88;
 const PASSPHRASE_MAX: usize = 0x80;
 const PASSCODE_VALIDATED_DATA: usize = 0x1c;
 const SCOPE_CONTEXT: u32 = 1;
@@ -165,6 +173,18 @@ pub trait Link {
     /// The passphrase of the newest PassphraseEntered credential in
     /// `context`.
     fn passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>>;
+
+    /// The password transported for a configuration change, which the
+    /// keystore must verify for the selected user before applying it.
+    fn configuration_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        self.passphrase(context)
+    }
+
+    /// Resolve the passphrase for FileVault inside the credential manager.
+    fn filevault_passphrase(&self, _: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        Err(refuse!("SEP FileVault requires a live ACM context"))
+    }
+
     fn exists(&self, context: &Handle) -> bool;
     /// Give `context` a PasscodeValidated credential.
     fn passcode_validated(&mut self, context: &Handle) -> Result<()>;
@@ -319,9 +339,10 @@ impl Credentials {
                 self.find(&handle)?.externalized = true;
                 Ok(Vec::new())
             }
-            ADD_CREDENTIAL => self.add(input),
-            CONTAINS_CREDENTIAL_TYPE | REMOVE_CREDENTIAL_BY_TYPE => {
-                let (handle, kind, scope) = type_and_scope(input)?;
+            ADD_CREDENTIAL => self.add(input, now / (FREQUENCY_HZ / 1_000)),
+            CONTAINS_CREDENTIAL_TYPE => self.contains_credential(input),
+            REMOVE_CREDENTIAL_BY_TYPE => {
+                let (handle, kind, scope) = credential_type_request(input)?;
                 if handle == NULL_HANDLE {
                     return Err(BAD_PARAMETER.into());
                 }
@@ -329,16 +350,12 @@ impl Credentials {
                     return Err(self.global("credential scope other than the context"));
                 }
                 let set = self.find(&handle)?;
-                if head.command == REMOVE_CREDENTIAL_BY_TYPE {
+                if kind == PASSPHRASE_EXTRACTABLE {
+                    set.data.clear_passphrase();
+                } else {
                     set.credentials.retain(|credential| credential.kind != kind);
-                    return Ok(Vec::new());
                 }
-                // containsCredentialType 0xfffffe0009292c08 fails a type
-                // the set lacks with kACMErrorNotFound, -7, which
-                // containsCredentialTypeSerialized 0xfffffe000929823c
-                // answers as a u32 0.
-                let found = set.credentials.iter().any(|c| c.kind == kind);
-                Ok(u32::from(found).to_le_bytes().to_vec())
+                Ok(Vec::new())
             }
             VERIFY_POLICY => self.verify_policy(head.version, input),
             VERIFY_ACL_CONSTRAINT | VERIFY_ACL_CONSTRAINT_FOR_OPERATION => {
@@ -348,9 +365,12 @@ impl Credentials {
             SET_ENVIRONMENT_VARIABLE | SET_ENVIRONMENT_VARIABLE_EXTENDED => self
                 .set_environment_variable(head.command == SET_ENVIRONMENT_VARIABLE_EXTENDED, input)
                 .map(|()| Vec::new()),
-            CONTEXT_SET_DATA | CONTEXT_GET_DATA => {
-                self.context_data(head.command == CONTEXT_SET_DATA, input, entropy)
-            }
+            CONTEXT_SET_DATA | CONTEXT_GET_DATA => self.context_data(
+                head.command == CONTEXT_SET_DATA,
+                input,
+                entropy,
+                now / (FREQUENCY_HZ / 1_000),
+            ),
             command => {
                 let leading = input.get(..4).map_or(0, |word| {
                     u32::from_le_bytes(word.try_into().expect("4 bytes"))
@@ -373,6 +393,7 @@ impl Credentials {
         set_data: bool,
         input: &[u8],
         entropy: &mut dyn Entropy,
+        now_ms: u64,
     ) -> Result<Vec<u8>, Failure> {
         let request = context_data::Request::decode(set_data, input)?;
         let handle = request.handle;
@@ -386,13 +407,14 @@ impl Credentials {
             Access::Allowed => {}
         }
         let encrypted = request.parameters == Parameters::Encrypted;
+        let secure_slot = matches!(kind, PASSPHRASE_SLOT | CONFIGURATION_PASSPHRASE_SLOT);
         let clear_with_version_zero = request.parameters == Parameters::VersionZero
-            && kind == PASSPHRASE_SLOT
+            && secure_slot
             && matches!(&request.operation, Operation::Set(bytes) if bytes.is_empty());
         let parameters_allowed = match request.parameters {
             Parameters::Plain => true,
             Parameters::VersionZero => clear_with_version_zero,
-            Parameters::Encrypted => kind == PASSPHRASE_SLOT,
+            Parameters::Encrypted => secure_slot,
             Parameters::Unsupported => false,
         };
         if !parameters_allowed {
@@ -419,6 +441,9 @@ impl Credentials {
                 if property > 4 {
                     return Err(BAD_PARAMETER.into());
                 }
+                if property == PROPERTY_TIMESTAMP && kind == PASSPHRASE_SLOT && !encrypted {
+                    return Ok(self.sets[at].data.passphrase_timestamp(size_only));
+                }
                 if property != 0 {
                     return Err(self.context_data_unmodeled(kind, "a separate property"));
                 }
@@ -437,7 +462,7 @@ impl Credentials {
                 if encrypted {
                     return data.read_encrypted(&handle, size_only, entropy);
                 }
-                if kind == PASSPHRASE_SLOT && data.has_protected_data() {
+                if data.has_protected_data(kind) {
                     return Err(context_data::DENIED.into());
                 }
                 let bytes = data.get(kind);
@@ -449,16 +474,20 @@ impl Credentials {
             }
             Operation::Set(bytes) => {
                 if clear_with_version_zero {
-                    self.sets[at].data.clear_passphrase();
+                    self.sets[at].data.clear_protected(kind);
                     return Ok(Vec::new());
                 }
                 if encrypted {
-                    self.sets[at]
-                        .data
-                        .write_encrypted(&handle, bytes, slot.maximum)?;
+                    self.sets[at].data.write_encrypted(
+                        &handle,
+                        kind,
+                        bytes,
+                        slot.maximum,
+                        now_ms,
+                    )?;
                     return Ok(Vec::new());
                 }
-                if kind == PASSPHRASE_SLOT && self.sets[at].data.has_protected_data() {
+                if self.sets[at].data.has_protected_data(kind) {
                     return Err(context_data::DENIED.into());
                 }
                 if bytes.len() > slot.maximum {
@@ -466,10 +495,10 @@ impl Credentials {
                 }
                 if slot.exclusive {
                     for set in &mut self.sets {
-                        set.data.set(kind, &[]);
+                        set.data.set(kind, &[], 0);
                     }
                 }
-                self.sets[at].data.set(kind, bytes);
+                self.sets[at].data.set(kind, bytes, now_ms);
                 Ok(Vec::new())
             }
         }
@@ -505,6 +534,9 @@ impl Credentials {
         }
         if variable == CONTEXT_POOL_INFO {
             return Ok(self.context_pool_info(now));
+        }
+        if variable == TIME_SINCE_BOOT_MS {
+            return Ok((now / (FREQUENCY_HZ / 1_000)).to_le_bytes().to_vec());
         }
         let answer = self.variables.get(variable);
         answer.map_err(|refused| self.environment_refused(refused))
@@ -703,7 +735,24 @@ impl Credentials {
         Ok(at)
     }
 
-    fn add(&mut self, input: &[u8]) -> core::result::Result<Vec<u8>, Failure> {
+    fn contains_credential(&mut self, input: &[u8]) -> core::result::Result<Vec<u8>, Failure> {
+        // Command 4's final word bounds the age of global credentials.
+        // The reference searches the named context first. This model
+        // has no global credentials to try if the local search misses.
+        let (handle, kind, _max_global_age) = credential_type_request(input)?;
+        usable(&handle)?;
+        let set = self.find(&handle)?;
+        let found = if kind == PASSPHRASE_EXTRACTABLE {
+            !set.data.passphrase().is_empty()
+        } else {
+            set.credentials
+                .iter()
+                .any(|credential| credential.kind == kind)
+        };
+        Ok(u32::from(found).to_le_bytes().to_vec())
+    }
+
+    fn add(&mut self, input: &[u8], now_ms: u64) -> core::result::Result<Vec<u8>, Failure> {
         if input.len() < ADD_INPUT_MIN {
             return Err(BAD_PARAMETER.into());
         }
@@ -714,21 +763,30 @@ impl Credentials {
         if !(1..=0x17).contains(&kind) || domain >= 4 || count > 0x100 {
             return Err(BAD_PARAMETER.into());
         }
-        if kind != PASSPHRASE_ENTERED {
-            return Err(self.unmodeled(
-                format!("adding credential type {kind} is not modeled"),
-                refuse!(
-                    "SEP credential manager does not add this credential type",
-                    kind
-                ),
-            ));
-        }
+        let length_offset = match kind {
+            PASSPHRASE_ENTERED => 4,
+            PASSPHRASE_EXTRACTABLE => 0,
+            _ => {
+                return Err(self.unmodeled(
+                    format!("adding credential type {kind} is not modeled"),
+                    refuse!(
+                        "SEP credential manager does not add this credential type",
+                        kind
+                    ),
+                ));
+            }
+        };
         let data_at = HANDLE_BYTES + CREDENTIAL_HEADER;
-        if length != PASSPHRASE_DATA || input.len() < data_at + length + 4 {
+        let passphrase_at = length_offset + 4;
+        if length != passphrase_at + PASSPHRASE_MAX || input.len() < data_at + length + 4 {
             return Err(BAD_PARAMETER.into());
         }
         let data = &input[data_at..data_at + length];
-        let passphrase = u32::from_le_bytes(data[4..8].try_into().expect("4 bytes")) as usize;
+        let passphrase = u32::from_le_bytes(
+            data[length_offset..passphrase_at]
+                .try_into()
+                .expect("4 bytes"),
+        ) as usize;
         if passphrase > PASSPHRASE_MAX {
             return Err(BAD_PARAMETER.into());
         }
@@ -744,6 +802,17 @@ impl Credentials {
             return Err(self.global("credential scope other than the context"));
         }
         let set = self.find(&handle)?;
+        if kind == PASSPHRASE_EXTRACTABLE {
+            if set.data.has_protected_data(PASSPHRASE_SLOT) {
+                return Err(context_data::DENIED.into());
+            }
+            set.data.set(
+                PASSPHRASE_SLOT,
+                &data[passphrase_at..passphrase_at + passphrase],
+                now_ms,
+            );
+            return Ok(Vec::new());
+        }
         if set.credentials.len() >= CREDENTIALS_PER_SET {
             set.credentials.remove(0);
         }
@@ -816,22 +885,65 @@ impl Link for Credentials {
             .iter()
             .find(|set| set.handle == *context)
             .ok_or(refuse!("SEP keybag verify's ACM secret names no context"))?;
-        let credential = set
+        if let Some(credential) = set
             .credentials
             .iter()
             .rev()
             .find(|credential| credential.kind == PASSPHRASE_ENTERED)
-            .ok_or(refuse!(
+        {
+            let length = u32::from_le_bytes(credential.data[4..8].try_into().expect("4 bytes"));
+            return Ok(Zeroizing::new(
+                credential.data[8..8 + length as usize].to_vec(),
+            ));
+        }
+        let passphrase = set.data.passphrase();
+        if passphrase.is_empty() {
+            return Err(refuse!(
                 "SEP keybag verify's ACM context holds no entered passphrase"
-            ))?;
-        let length = u32::from_le_bytes(credential.data[4..8].try_into().expect("4 bytes"));
-        Ok(Zeroizing::new(
-            credential.data[8..8 + length as usize].to_vec(),
-        ))
+            ));
+        }
+        Ok(Zeroizing::new(passphrase.to_vec()))
     }
 
     fn exists(&self, context: &Handle) -> bool {
         *context != NULL_HANDLE && self.sets.iter().any(|set| set.handle == *context)
+    }
+
+    fn configuration_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        let set = self
+            .sets
+            .iter()
+            .find(|set| set.handle == *context)
+            .ok_or(refuse!(
+                "SEP configuration password refers to a missing ACM context"
+            ))?;
+        let candidate = set.data.configuration_passphrase();
+        if candidate.is_empty() {
+            return self.passphrase(context);
+        }
+        Ok(Zeroizing::new(candidate.to_vec()))
+    }
+
+    fn filevault_passphrase(&self, context: &Handle) -> Result<Zeroizing<Vec<u8>>> {
+        let set = self
+            .sets
+            .iter()
+            .find(|set| set.handle == *context && set.externalized)
+            .ok_or(refuse!(
+                "SEP FileVault requires a live externalized ACM context"
+            ))?;
+        // AppleKeyStore's fv_init_cred_from_secret checks the extractable
+        // passphrase credential first, then reads slot 5 inside ACM.
+        let mut passphrase = set.data.passphrase();
+        if passphrase.is_empty() {
+            passphrase = set.data.configuration_passphrase();
+        }
+        if passphrase.is_empty() {
+            return Err(refuse!(
+                "SEP FileVault's ACM context has no volume passphrase"
+            ));
+        }
+        Ok(Zeroizing::new(passphrase.to_vec()))
     }
 
     fn passcode_validated(&mut self, context: &Handle) -> Result<()> {
@@ -867,8 +979,9 @@ fn usable(handle: &Handle) -> core::result::Result<(), Failure> {
     Ok(())
 }
 
-/// Commands 4 and 9: the handle, a u32 credential type and a u32 scope.
-fn type_and_scope(input: &[u8]) -> core::result::Result<(Handle, u32, u32), Failure> {
+/// The handle, followed by the type and either the age bound (command 4)
+/// or the scope mask (command 9).
+fn credential_type_request(input: &[u8]) -> core::result::Result<(Handle, u32, u32), Failure> {
     if input.len() != TYPE_AND_SCOPE_INPUT {
         return Err(BAD_PARAMETER.into());
     }

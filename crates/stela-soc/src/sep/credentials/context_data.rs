@@ -16,8 +16,13 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 pub(super) const DENIED: i32 = -1;
+/// The write-only passphrase slot used by an authenticated configuration
+/// change. The 26B123 storage table gives 5 and 7 the same transport codec.
+pub(super) const CONFIGURATION_PASSPHRASE_SLOT: u32 = 5;
 pub(super) const PASSPHRASE_SLOT: u32 = 7;
 pub(super) const TRANSPORT_SEED: u32 = 13;
+/// `_getDataPropertyAddress`: the slot's last write time in milliseconds.
+pub(super) const PROPERTY_TIMESTAMP: u16 = 1;
 const TRANSPORT_VERSION_PARAMETER: u32 = 14;
 const TRANSPORT_VERSION: u8 = 2;
 const SEED_BYTES: usize = 32;
@@ -126,7 +131,7 @@ pub(super) fn slot(kind: u32) -> Result<Slot, i32> {
     use Access::{Allowed, Denied, Unmodeled};
     let (read, write, maximum, exclusive) = match kind {
         1 | 3 => (Allowed, Allowed, 0xe00, true),
-        5 => (Denied, Allowed, 0x100, false),
+        CONFIGURATION_PASSPHRASE_SLOT => (Denied, Allowed, 0x100, false),
         PASSPHRASE_SLOT => (Allowed, Allowed, 0x100, false),
         9 => (Denied, Unmodeled, 0x14, false),
         10 => (Allowed, Allowed, 0x10, false),
@@ -151,6 +156,8 @@ pub(super) struct Storage {
     // as the reference's seed derived from a private salt and the handle.
     seed: Option<Zeroizing<[u8; SEED_BYTES]>>,
     protected: Option<Zeroizing<Vec<u8>>>,
+    protected_configuration: Option<Zeroizing<Vec<u8>>>,
+    passphrase_written_at_ms: u64,
 }
 
 impl Storage {
@@ -161,10 +168,13 @@ impl Storage {
             .map_or(&[], |(_, data)| data.as_slice())
     }
 
-    pub fn set(&mut self, kind: u32, bytes: &[u8]) {
+    pub fn set(&mut self, kind: u32, bytes: &[u8], now_ms: u64) {
         self.slots.retain(|(id, _)| *id != kind);
         if !bytes.is_empty() {
             self.slots.push((kind, Zeroizing::new(bytes.to_vec())));
+        }
+        if kind == PASSPHRASE_SLOT {
+            self.passphrase_written_at_ms = if bytes.is_empty() { 0 } else { now_ms };
         }
     }
 
@@ -180,13 +190,46 @@ impl Storage {
         Ok(self.seed.as_ref().expect("context has a seed").to_vec())
     }
 
-    pub fn has_protected_data(&self) -> bool {
-        self.protected.is_some()
+    pub fn has_protected_data(&self, kind: u32) -> bool {
+        match kind {
+            PASSPHRASE_SLOT => self.protected.is_some(),
+            CONFIGURATION_PASSPHRASE_SLOT => self.protected_configuration.is_some(),
+            _ => false,
+        }
     }
 
     pub fn clear_passphrase(&mut self) {
-        self.protected = None;
-        self.set(PASSPHRASE_SLOT, &[]);
+        self.clear_protected(PASSPHRASE_SLOT);
+    }
+
+    pub fn passphrase(&self) -> &[u8] {
+        self.protected
+            .as_deref()
+            .map_or_else(|| self.get(PASSPHRASE_SLOT), |bytes| bytes.as_slice())
+    }
+
+    pub fn configuration_passphrase(&self) -> &[u8] {
+        self.protected_configuration.as_deref().map_or_else(
+            || self.get(CONFIGURATION_PASSPHRASE_SLOT),
+            |bytes| bytes.as_slice(),
+        )
+    }
+
+    pub fn clear_protected(&mut self, kind: u32) {
+        match kind {
+            PASSPHRASE_SLOT => self.protected = None,
+            CONFIGURATION_PASSPHRASE_SLOT => self.protected_configuration = None,
+            _ => return,
+        }
+        self.set(kind, &[], 0);
+    }
+
+    pub fn passphrase_timestamp(&self, size_only: bool) -> Vec<u8> {
+        if size_only {
+            8u32.to_le_bytes().to_vec()
+        } else {
+            self.passphrase_written_at_ms.to_le_bytes().to_vec()
+        }
     }
 
     pub fn read_encrypted(
@@ -195,10 +238,7 @@ impl Storage {
         size_only: bool,
         entropy: &mut dyn Entropy,
     ) -> Result<Vec<u8>, Failure> {
-        let clear = self
-            .protected
-            .as_deref()
-            .map_or_else(|| self.get(PASSPHRASE_SLOT), |bytes| bytes.as_slice());
+        let clear = self.passphrase();
         if clear.is_empty() {
             return Ok(if size_only {
                 0u32.to_le_bytes().to_vec()
@@ -220,11 +260,13 @@ impl Storage {
     pub fn write_encrypted(
         &mut self,
         handle: &Handle,
+        kind: u32,
         bytes: &[u8],
         maximum: usize,
+        now_ms: u64,
     ) -> Result<(), i32> {
         if bytes.is_empty() {
-            self.clear_passphrase();
+            self.clear_protected(kind);
             return Ok(());
         }
         if bytes[0] != TRANSPORT_VERSION
@@ -241,8 +283,17 @@ impl Storage {
             .decrypt(&Nonce::from(nonce), &bytes[1 + NONCE_BYTES..])
             .map_err(|_| DENIED)?;
         // Leave the previous value available if authentication of a new one fails.
-        self.protected = Some(Zeroizing::new(clear));
-        self.set(PASSPHRASE_SLOT, &[]);
+        self.set(kind, &[], 0);
+        match kind {
+            PASSPHRASE_SLOT => {
+                self.protected = Some(Zeroizing::new(clear));
+                self.passphrase_written_at_ms = now_ms;
+            }
+            CONFIGURATION_PASSPHRASE_SLOT => {
+                self.protected_configuration = Some(Zeroizing::new(clear));
+            }
+            _ => return Err(BAD_PARAMETER),
+        }
         Ok(())
     }
 }

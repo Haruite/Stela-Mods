@@ -203,6 +203,7 @@ impl ParseState<'_> {
                 options.usb4_approved.push(uuid);
             }
             EXTERNAL_DISKS => options.external_disks = true,
+            NO_BOOT_DISK_PARTITIONS => options.boot_disk_partitions = false,
             "--audio-check" => {
                 if options.audio_check.is_some() {
                     return Err(Error::DuplicateAudioCheck);

@@ -12,6 +12,20 @@ pub(super) fn number(value: u8) -> Vec<u8> {
     }
 }
 
+pub(super) fn signed_number(value: i64) -> Vec<u8> {
+    let bytes = value.to_be_bytes();
+    let mut start = 0;
+    while start < bytes.len() - 1
+        && matches!(
+            (bytes[start], bytes[start + 1]),
+            (0, 0..=0x7f) | (0xff, 0x80..=0xff)
+        )
+    {
+        start += 1;
+    }
+    tagged(2, &bytes[start..])
+}
+
 /// Only fixed-size, internally authored fields reach this encoder.
 pub(super) fn tagged(tag: u8, bytes: &[u8]) -> Vec<u8> {
     assert!(bytes.len() < 256);
@@ -61,7 +75,7 @@ pub(super) fn octet_strings(bytes: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
 
 /// The content of the DER element with `tag` at the start of `bytes`, and
 /// the bytes after it.
-fn element(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8])> {
+pub(super) fn element(bytes: &[u8], tag: u8) -> Result<(&[u8], &[u8])> {
     let malformed = || refuse!("SEP keystore dictionary is not the DER it expects");
     let (&found, rest) = bytes.split_first().ok_or_else(malformed)?;
     let (&first, rest) = rest.split_first().ok_or_else(malformed)?;

@@ -434,15 +434,14 @@ fn a_disk_on_the_root_port_needs_no_hub() {
 
 #[test]
 fn disks_behind_a_hub_enumerate_read_write_and_flush() {
-    let hub = Hub::new(
-        Disks(vec![disk("a", 300, false), disk("b", 16, true)]),
-        "HUB",
-    )
-    .unwrap();
+    let mut disks = vec![disk("a", 300, false)];
+    disks.extend((0..7).map(|_| disk("extra", 8, false)));
+    disks.push(disk("b", 16, true));
+    let hub = Hub::new(Disks(disks), "HUB").unwrap();
     let mut bench = host::bench(hub);
     let mut found = host::run(&mut bench);
     assert!(found.failures.is_empty(), "{:?}", found.failures);
-    assert_eq!(found.disks.len(), 2);
+    assert_eq!(found.disks.len(), 9);
     let mut first = found.disks.remove(0);
     let identity = first.identity().clone();
     assert_eq!((identity.blocks, identity.block_size), (300, 512));
@@ -450,8 +449,8 @@ fn disks_behind_a_hub_enumerate_read_write_and_flush() {
     assert_eq!(identity.serial, "00000000000A");
     assert_eq!(identity.location, "xhci test port 1.1 interface 0 LUN 0");
     assert_eq!(
-        found.disks[0].identity().location,
-        "xhci test port 1.2 interface 0 LUN 0"
+        found.disks.last().unwrap().identity().location,
+        "xhci test port 1.9 interface 0 LUN 0"
     );
     assert!(!identity.read_only);
     // 200 blocks: two chunks of at most 64 KiB.
@@ -469,14 +468,14 @@ fn disks_behind_a_hub_enumerate_read_write_and_flush() {
     // Out of range fails before the bus; the device's own refusals
     // report their sense.
     assert!(first.read(300, &mut [0u8; 512]).is_err());
-    let mut second = found.disks.remove(0);
-    assert!(second.identity().read_only);
+    let mut last = found.disks.pop().unwrap();
+    assert!(last.identity().read_only);
     assert!(matches!(
-        second.write(0, &[0u8; 512]),
+        last.write(0, &[0u8; 512]),
         Err(BlockError::ReadOnly)
     ));
     assert_eq!(
-        second.command(&[0x04, 0, 0, 0, 0, 0], Data::None),
+        last.command(&[0x04, 0, 0, 0, 0, 0], Data::None),
         Err(BlockError::Sense(Sense {
             key: Sense::ILLEGAL_REQUEST,
             asc: 0x20,
@@ -485,6 +484,6 @@ fn disks_behind_a_hub_enumerate_read_write_and_flush() {
     );
     // The device still answers after the failed command.
     let mut block = [0u8; 512];
-    second.read(15, &mut block).unwrap();
+    last.read(15, &mut block).unwrap();
     assert_eq!(block[0], expected(15 * 512));
 }
