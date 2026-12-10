@@ -71,6 +71,9 @@ struct Card {
     /// A controller that can be turned off and whose mode sets with a
     /// connector are refused.
     refused_light: Option<u32>,
+    /// A committed mode whose connector reports a failed link.
+    bad_link_rate: Option<u32>,
+    legacy_dp_clock: Option<u32>,
     flip_error: Option<i64>,
     /// The driver's name `DRM_IOCTL_VERSION` gives.
     driver: &'static [u8],
@@ -139,6 +142,8 @@ impl Card {
             busy_40: 0,
             refused_crtc: None,
             refused_light: None,
+            bad_link_rate: None,
+            legacy_dp_clock: None,
             flip_error: None,
             driver: b"nouveau",
             immediate: true,
@@ -307,19 +312,29 @@ unsafe impl Drm for &mut Card {
                     let object = &mut *argument.cast::<ObjectProperties>();
                     assert_eq!(object.kind, OBJECT_CONNECTOR);
                     assert!(matches!(object.id, 50 | 51));
-                    let offered: &[u32] = if self.scaler {
-                        &[71, 69, 70]
-                    } else {
-                        &[71, 69]
-                    };
+                    let mut offered = Vec::from([71, 69, 72]);
+                    if self.scaler {
+                        offered.insert(2, 70);
+                    }
+                    if object.id == 51 && self.legacy_dp_clock.is_some() {
+                        offered.push(73);
+                    }
                     let index = (object.id - 50) as usize;
                     let edid = self.edids[index].as_ref().map_or(0, |_| 90 + index as u64);
+                    let mode = [self.set_40, self.set][index].map(|(mode, _)| refresh(&mode));
+                    let link = u64::from(mode.is_some() && mode == self.bad_link_rate);
                     if object.count as usize >= offered.len() {
                         let list = object.properties as *mut u32;
                         ptr::copy_nonoverlapping(offered.as_ptr(), list, offered.len());
                         let values = object.values as *mut u64;
                         for (at, &property) in offered.iter().enumerate() {
-                            values.add(at).write(if property == 71 { edid } else { 0 });
+                            let value = match property {
+                                71 => edid,
+                                72 => link,
+                                73 => u64::from(self.legacy_dp_clock.unwrap()),
+                                _ => 0,
+                            };
+                            values.add(at).write(value);
                         }
                     }
                     object.count = offered.len() as u32;
@@ -330,9 +345,11 @@ unsafe impl Drm for &mut Card {
                         69 => b"DPMS",
                         70 => SCALING_MODE,
                         71 => EDID,
+                        72 => LINK_STATUS,
+                        73 => LEGACY_DP_CLOCK,
                         other => panic!("property {other}"),
                     };
-                    self.property_reads += u32::from(info.id != 71);
+                    self.property_reads += u32::from(info.id == 69 || info.id == 70);
                     info.name = [0; 32];
                     info.name[..name.len()].copy_from_slice(name);
                     let values = info.values as *mut u64;

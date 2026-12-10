@@ -394,6 +394,23 @@ impl Scanout for MirroredScanout {
         self.scanout.refresh_rates()
     }
 
+    fn display_modes(&self) -> Vec<(ScanoutMode, u32)> {
+        self.scanout.display_modes()
+    }
+
+    fn set_display_mode(&mut self, mode: ScanoutMode, millihertz: u32) -> Result<u32> {
+        let resized = mode != self.mode();
+        let refresh = self.scanout.set_display_mode(mode, millihertz)?;
+        if resized {
+            self.frame = Box::default();
+        }
+        Ok(refresh)
+    }
+
+    fn take_recovered_refresh(&mut self) -> Option<u32> {
+        self.scanout.take_recovered_refresh()
+    }
+
     /// A frame the GPU composes is not kept here: the mirror holds the
     /// frames the CPU composes.
     fn try_present_gpu(

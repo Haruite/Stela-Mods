@@ -295,6 +295,19 @@ impl Listing {
         }
     }
 
+    /// A slower timing of the same size worked after faster rates failed.
+    pub(super) fn runs_at(&mut self, refresh: u32) {
+        for mode in &mut self.modes {
+            if matches!(mode.verdict, Verdict::Runs | Verdict::Offered) {
+                mode.verdict = match mode.refresh.cmp(&refresh) {
+                    core::cmp::Ordering::Greater => Verdict::Refused,
+                    core::cmp::Ordering::Equal => Verdict::Runs,
+                    core::cmp::Ordering::Less => Verdict::Offered,
+                };
+            }
+        }
+    }
+
     /// The driver refused to set the output: it is dark, and the mode it
     /// was to run is the one refused.
     pub(super) fn refuse(&mut self, error: Error) {

@@ -13,8 +13,8 @@
 //!
 //! [`Scanout::try_present_gpu`]: stela_soc::machine::Scanout::try_present_gpu
 use super::{
-    Node,
     super::{client, gate},
+    Node,
 };
 use crate::{engine::host, output};
 use alloc::{sync::Arc, vec::Vec};
@@ -40,6 +40,8 @@ pub(super) struct Composition {
     /// The frame composed into the hidden buffer, whose flip waits for its
     /// composition: its serial and the counter at its commit.
     pending: Option<(u64, u64)>,
+    /// The viewport changed while the hidden buffer was being composed.
+    discard_flip: bool,
     /// Why the GPU composes none of the display's frames.
     refused: Option<&'static str>,
     /// A device that must reopen before its scanout imports can be tried.
@@ -117,6 +119,7 @@ impl Composition {
             .compose_display(&shared.target, index, &frame)
         {
             Ok((serial, copied)) => {
+                self.discard_flip = false;
                 if let Some((_, committed)) = self.pending.replace((serial, host::rdtsc())) {
                     self.note(committed, tsc_hz, replaced);
                 }
@@ -144,6 +147,11 @@ impl Composition {
     /// Whether a composition waits for its flip.
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Keep tracking the writer of the hidden buffer without flipping it.
+    pub(super) fn discard_frame(&mut self) {
+        self.discard_flip = self.pending.is_some();
     }
 
     /// Queues the flip of the hidden buffer's composed frame once its
@@ -206,7 +214,11 @@ impl Composition {
         let Some((_, committed)) = self.pending.take() else {
             return;
         };
-        self.note(committed, tsc_hz, false);
+        let discarded = core::mem::take(&mut self.discard_flip);
+        self.note(committed, tsc_hz, discarded);
+        if discarded {
+            return;
+        }
         // A refused flip is the display's to report at its next flush.
         let _ = display.present_drawn();
     }

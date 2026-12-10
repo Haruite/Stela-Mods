@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stela <stela@localhost>
+Date: Wed, 09 Dec 2026 12:05:22 +0000
+Subject: [PATCH] drm/dp: keep AUX I2C transactions combined without bare addresses
+
+When a DP AUX implementation cannot send address-only packets, put the
+STOP on the last data packet of the combined I2C transfer. A STOP after
+the E-DDC segment write clears the segment before the display data read
+and can lose timings stored past the first two EDID blocks.
+
+---
+diff --git a/drivers/gpu/drm/display/drm_dp_helper.c b/drivers/gpu/drm/display/drm_dp_helper.c
+index 488fd123a01adb7c063d14e3952370726a3b65d6..c5090c791c5a4baa77c14546fb2bd0c735e77e20 100644
+--- a/drivers/gpu/drm/display/drm_dp_helper.c
++++ b/drivers/gpu/drm/display/drm_dp_helper.c
+@@ -2192,7 +2192,12 @@ static int drm_dp_i2c_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs,
+ 			msg.buffer = msgs[i].buf + j;
+ 			msg.size = min(transfer_size, msgs[i].len - j);
+ 
+-			if (j + msg.size == msgs[i].len && aux->no_zero_sized)
++			/* Without a bare address packet, finish on the last
++			 * data packet of the combined I2C transaction. An
++			 * earlier STOP clears an E-DDC segment selection.
++			 */
++			if (aux->no_zero_sized && i + 1 == num &&
++			    j + msg.size == msgs[i].len)
+ 				msg.request &= ~DP_AUX_I2C_MOT;
+ 			err = drm_dp_i2c_drain_msg(aux, &msg);
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_connector.c b/drivers/gpu/drm/nouveau/nouveau_connector.c
+index ea4a6cd1eb0e1a475d9c21cb75c3b8e0f041f34f..f923731be641d0b6bca04698c407105f27a40f11 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_connector.c
++++ b/drivers/gpu/drm/nouveau/nouveau_connector.c
+@@ -608,13 +608,11 @@ nouveau_connector_detect(struct drm_connector *connector, bool force)
+ 			 * the sink as a write start/stop and the read is never
+ 			 * ended with MOT=0. Some sinks then answer the next
+ 			 * EDID read from another offset and no block is valid.
+-			 * Read such a sink again without zero-sized transfers,
+-			 * where the last chunk of each message ends it, as
+-			 * NVIDIA's own DisplayPort library reads EDID through
+-			 * the same control, and keep that for this connector.
+-			 * The first read stays drm's own: without zero-sized
+-			 * transfers a segment write ends with a stop, which
+-			 * loses EDID blocks past the second.
++			 * Read such a sink again without zero-sized transfers
++			 * and keep that for this connector. The DP helper
++			 * finishes the combined read with its last data
++			 * packet, keeping the E-DDC segment selected until
++			 * the read is complete.
+ 			 */
+ 			if (!new_edid && nv_encoder->dcb->type == DCB_OUTPUT_DP &&
+ 			    nv_encoder->i2c == &nv_connector->aux.ddc &&

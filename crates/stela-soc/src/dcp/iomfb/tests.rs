@@ -1663,14 +1663,8 @@ fn pacing_reports_rate_gaps_stalls_lateness_and_queue_depth() {
     let text = pacing.to_string();
     let mut lines = text.lines();
     let line = lines.next().unwrap();
-    // The swaps sampled follow on a line of their own.
-    assert!(
-        lines
-            .next()
-            .is_some_and(|swaps| swaps.starts_with("DCP SWAPS ")),
-        "{text}"
-    );
-    assert_eq!(pacing.swaps.len(), SAMPLED_SWAPS);
+    assert!(lines.next().is_none(), "{text}");
+    assert!(pacing.swaps.is_empty());
     assert!(
         line.starts_with("DCP PACING seconds=10.0 presented=") && line.contains(" merged=1 "),
         "{line}"
@@ -1903,7 +1897,6 @@ fn a_cursor_only_swap_presents_only_the_rows_its_rectangles_cover() {
     cursor_at(&mut methods, 4, false);
     methods.present(2 * period, |_, _| true).unwrap();
     assert_eq!(*presented.borrow(), [None, Some(1..7), Some(4..7)]);
-
 }
 
 #[test]
@@ -1920,7 +1913,10 @@ fn a_ready_cursor_can_move_over_the_displayed_frame_without_completing_a_swap() 
         let mut methods = Methods::new(Box::new(screen), interface());
         let period = methods.refresh_ticks;
         let read = |address: u64, bytes: &mut [u8]| {
-            assert!(!(0x2000..0x3000).contains(&address), "fenced desktop was read");
+            assert!(
+                !(0x2000..0x3000).contains(&address),
+                "fenced desktop was read"
+            );
             let color = if address >= 0x8000 { 0xff } else { 0x20 };
             for pixel in bytes.chunks_exact_mut(4) {
                 pixel.copy_from_slice(&[color, color, color, 0xff]);
@@ -2567,7 +2563,7 @@ fn the_pacing_report_samples_each_swaps_times_and_record_words() {
     const MS: u64 = 24_000;
     let screen = TestScreen(Rc::default(), Some(MODE));
     let mut methods = Methods::new(Box::new(screen), interface());
-    methods.set_swap_tracing(false);
+    methods.set_swap_tracing(true);
     methods.notified = true;
     let period = methods.refresh_ticks;
     let answer_all = |methods: &mut Methods, at: u64| {
@@ -3288,6 +3284,154 @@ fn the_ap_switches_the_monitor_between_the_rates_of_its_size() {
             "DCP macOS set the display to 144000 mHz (advertised timing 1)",
         ]
     );
+}
+
+#[test]
+fn a_saved_startup_rate_keeps_the_legacy_timing_and_a_later_recovery_republishes_it() {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    struct Screen {
+        rate: u32,
+        ready: Arc<AtomicBool>,
+        recovered: Arc<AtomicBool>,
+    }
+    impl Scanout for Screen {
+        fn mode(&self) -> Mode {
+            FULL_HD
+        }
+        fn refresh_millihertz(&self) -> u32 {
+            self.rate
+        }
+        fn refresh_rates(&self) -> Vec<u32> {
+            alloc::vec![240_000, 144_000]
+        }
+        fn set_display_mode(&mut self, _: Mode, rate: u32) -> Result<u32> {
+            if self.ready.load(Relaxed) {
+                self.rate = rate;
+            }
+            Ok(self.rate)
+        }
+        fn present(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn take_recovered_refresh(&mut self) -> Option<u32> {
+            if !self.recovered.swap(false, Relaxed) {
+                return None;
+            }
+            self.rate = 144_000;
+            Some(self.rate)
+        }
+    }
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let recovered = Arc::new(AtomicBool::new(false));
+    let mut methods = Methods::new(
+        Box::new(Screen {
+            rate: 144_000,
+            ready: ready.clone(),
+            recovered: recovered.clone(),
+        }),
+        interface(),
+    );
+    let input = Packed::new()
+        .u32(modes::COLOR_ID)
+        .u32(modes::OTHER_TIMING_IDS)
+        .finish(8)
+        .unwrap();
+
+    assert_eq!(
+        returned(methods.call(*b"A413", &input, 4)),
+        IO_RETURN_SUCCESS.to_le_bytes()
+    );
+    assert_eq!(methods.refresh_ticks, refresh_ticks(144_000));
+    assert_eq!(
+        methods.digital_out(),
+        Some((modes::COLOR_ID, modes::TIMING_ID))
+    );
+    assert_eq!(
+        drain(&mut methods, &[1]).last().map(|(tag, _)| *tag),
+        Some(PROP_END)
+    );
+
+    ready.store(true, Relaxed);
+    assert_eq!(
+        returned(methods.call(*b"A413", &input, 4)),
+        IO_RETURN_SUCCESS.to_le_bytes()
+    );
+    assert_eq!(methods.refresh_ticks, refresh_ticks(240_000));
+    assert_eq!(
+        methods.digital_out(),
+        Some((modes::COLOR_ID, modes::OTHER_TIMING_IDS))
+    );
+    drain(&mut methods, &[1]);
+
+    recovered.store(true, Relaxed);
+    methods.refresh(1);
+    assert_eq!(methods.refresh_ticks, refresh_ticks(144_000));
+    assert_eq!(
+        methods.digital_out(),
+        Some((modes::COLOR_ID, modes::TIMING_ID))
+    );
+    assert!(
+        drain(&mut methods, &[1])
+            .iter()
+            .any(|(tag, _)| *tag == PROP_END)
+    );
+}
+
+#[test]
+fn the_ap_can_select_a_different_size_and_keeps_its_mode_on_refusal() {
+    const REDUCED: Mode = Mode {
+        width: 1280,
+        height: 720,
+        ..FULL_HD
+    };
+
+    struct Screen(Mode, bool);
+    impl Scanout for Screen {
+        fn mode(&self) -> Mode {
+            self.0
+        }
+        fn display_modes(&self) -> Vec<(Mode, u32)> {
+            alloc::vec![(FULL_HD, 60_000), (REDUCED, 240_000)]
+        }
+        fn set_display_mode(&mut self, mode: Mode, rate: u32) -> Result<u32> {
+            if self.1 {
+                self.0 = mode;
+                Ok(rate)
+            } else {
+                Err(refuse!("the mode set failed"))
+            }
+        }
+        fn present(&mut self, _: &[u8]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let select = |timing: u32| {
+        Packed::new()
+            .u32(modes::COLOR_ID)
+            .u32(timing)
+            .finish(8)
+            .unwrap()
+    };
+    for allowed in [false, true] {
+        let mut methods = Methods::new(Box::new(Screen(FULL_HD, allowed)), interface());
+        let set = select(modes::OTHER_TIMING_IDS);
+        let status = returned(methods.call(*b"A413", &set, 4));
+        if allowed {
+            assert_eq!(status, IO_RETURN_SUCCESS.to_le_bytes());
+            assert_eq!(methods.mode(), REDUCED);
+            assert_eq!(methods.refresh_ticks, 100_000);
+            returned(methods.call(*b"A413", &select(modes::TIMING_ID), 4));
+        } else {
+            assert_eq!(status, LINK_UNSUPPORTED.to_le_bytes());
+            assert_eq!(methods.digital_out(), None);
+        }
+        assert_eq!(methods.mode(), FULL_HD);
+        assert_eq!(methods.refresh_ticks, 400_000);
+    }
 }
 
 /// Each offer's layer count and the physical address of its first pixel.

@@ -1713,10 +1713,15 @@ struct Setup {
 }
 
 impl Setup {
-    fn of(claimed: &[Claimed]) -> Self {
+    fn of(claimed: &[Claimed], dp_uhbr: bool) -> Self {
+        let nouveau_uhbr = dp_uhbr
+            && claimed
+                .iter()
+                .any(|gpu| gpu.stack.kernel.driver == "nouveau");
         let command_line = claimed
             .iter()
             .filter_map(|claimed| claimed.parameters.as_deref())
+            .chain(nouveau_uhbr.then_some("nouveau.config=NvDpUhbr=1"))
             .collect::<Vec<_>>()
             .join(" ");
         let mut searched: Vec<stela_linux::function::Identity> = Vec::new();
@@ -1943,6 +1948,7 @@ pub(super) struct Machine {
     pub random: Seeded,
     pub tsc_hz: u64,
     pub wall: Option<RtcReading>,
+    pub dp_uhbr: bool,
     /// The host heap capacity reported to the linked graphics runtime.
     #[cfg(feature = "nvk")]
     pub heap_bytes: u64,
@@ -2123,6 +2129,7 @@ pub(super) fn open(machine: Machine, claimed: Vec<Claimed>) -> Result<(), Error>
         random,
         tsc_hz,
         wall,
+        dp_uhbr,
         #[cfg(feature = "nvk")]
         heap_bytes,
     } = machine;
@@ -2207,6 +2214,7 @@ pub(super) fn open(machine: Machine, claimed: Vec<Claimed>) -> Result<(), Error>
     }
     #[cfg(feature = "nvk")]
     BOOT_CPU.store(host::processor(), Ordering::Relaxed);
+    let setup = Setup::of(&claimed, dp_uhbr);
     let (owner, threads, job) = work.dispatch_linux(|runtime| {
         Ok(mount_and_start(
             work,
@@ -2214,6 +2222,7 @@ pub(super) fn open(machine: Machine, claimed: Vec<Claimed>) -> Result<(), Error>
             platform,
             domain.clone(),
             claimed,
+            setup,
             time.as_ref(),
         ))
     })??;
@@ -2281,6 +2290,7 @@ fn mount_and_start(
     platform: Host,
     domain: Arc<Domain<SLOTS>>,
     claimed: ManuallyDrop<Vec<Claimed>>,
+    setup: Setup,
     time: &dyn Clock,
 ) -> Result<MountedStartup, Error> {
     let deadline = time
@@ -2339,7 +2349,6 @@ fn mount_and_start(
     let ready = unsafe { srcu.join() }.map_err(|failure| Error::Srcu(failure.error))?;
     let probing = host::rdtsc();
     START_TICKS[0].store(probing.wrapping_sub(started), Ordering::Relaxed);
-    let setup = Setup::of(&claimed);
     let (claimed, later) = by_probe_turn(claimed);
     let completed = Rc::new(Cell::new(None));
     let job = Box::pin(Start {

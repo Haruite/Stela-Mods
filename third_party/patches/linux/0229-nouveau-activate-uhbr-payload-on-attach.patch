@@ -1,0 +1,258 @@
+Subject: drm/nouveau: activate the UHBR payload with the SOR
+
+Stage the source and receiver allocation before enabling the output and
+check for a fresh ACT acknowledgment after the display core update.
+Send an explicit ACT when attach leaves it pending.
+
+Set the driver-owned CA7D pixel clock configuration while programming the
+two clock words. For a primary window timeout log the notifier, DMA
+pointers and two samples of the hardware raster position.
+
+References:
+https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/common/displayport/src/dp_connectorimpl2x.cpp
+https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/nvidia-modeset/src/nvkms-evo4.c
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -51,6 +51,7 @@
+ #include <nvif/cl0002.h>
+ #include <nvif/event.h>
+ #include <nvif/if0012.h>
++#include <nvif/if0013.h>
+ #include <nvif/if0014.h>
+ #include <nvif/timer.h>
+ 
+@@ -2154,7 +2155,7 @@
+ 	struct nv50_core *core = disp->core;
+ 	struct nv50_outp_atom *outp;
+ 	struct nv50_mstm *mstm;
+-	int i, ret;
++	int i, ret, update_ret;
+ 
+ 	NV_ATOMIC(drm, "commit core %08x\n", interlock[NV50_DISP_INTERLOCK_BASE]);
+ 
+@@ -2165,9 +2166,9 @@
+ 	}
+ 
+ 	core->func->ntfy_init(disp->sync, NV50_DISP_CORE_NTFY);
+-	ret = core->func->update(core, interlock, true);
+-	if (ret)
+-		NV_ERROR(drm, "core update rejected while %s: %d\n", phase, ret);
++	update_ret = core->func->update(core, interlock, true);
++	if (update_ret)
++		NV_ERROR(drm, "core update rejected while %s: %d\n", phase, update_ret);
+ 
+ 	ret = core->func->ntfy_wait_done(disp->sync, NV50_DISP_CORE_NTFY,
+ 					disp->core->chan.base.device);
+@@ -2214,7 +2215,7 @@
+ 											&conn->base);
+ 					link_ok = !conn_state ||
+ 						  READ_ONCE(conn_state->link_status) == DRM_LINK_STATUS_GOOD;
+-					if (link_ok && nouveau_dp_uhbr_finish(nv_encoder)) {
++					if (link_ok && nouveau_dp_uhbr_finish(nv_encoder, update_ret ?: ret)) {
+ 						nv50_sor_dp_link_status(state, conn, DRM_LINK_STATUS_BAD);
+ 						link_ok = false;
+ 					}
+@@ -2244,6 +2245,42 @@
+ 			}
+ 		}
+ 	}
++}
++
++static void
++nv50_disp_log_wndw_timeout(struct nv50_wndw *wndw, struct nv50_wndw_atom *asyw, int error)
++{
++	struct drm_plane *plane = &wndw->plane;
++	struct drm_crtc *crtc = asyw->state.crtc;
++	struct nouveau_drm *drm = nouveau_drm(plane->dev);
++	struct nv50_disp *disp = nv50_disp(plane->dev);
++	struct nvif_head_scanoutpos_v0 first = {}, second = {};
++	struct nvif_object *head;
++	int ret;
++
++	NV_ERROR(drm, "%s: notifier timeout %d, status %#x\n", plane->name, error,
++		 nouveau_bo_rd32(disp->sync, asyw->ntfy.offset / 4));
++
++	if (!crtc || crtc->primary != plane || wndw->interlock.type != NV50_DISP_INTERLOCK_WNDW)
++		return;
++
++	NV_ERROR(drm, "%s DMA GET/PUT %#x/%#x\n", plane->name,
++		 NVIF_RV32(&wndw->wndw.base.user, NV507C, GET, PTR), wndw->wndw.put);
++
++	head = &nouveau_crtc(crtc)->head.object;
++	ret = nvif_mthd(head, NVIF_HEAD_V0_SCANOUTPOS, &first, sizeof(first));
++	if (!ret) {
++		usleep_range(1000, 2000);
++		ret = nvif_mthd(head, NVIF_HEAD_V0_SCANOUTPOS, &second, sizeof(second));
++	}
++	if (ret) {
++		NV_ERROR(drm, "%s: scanout position unavailable: %d\n", crtc->name, ret);
++		return;
++	}
++
++	NV_ERROR(drm, "%s: scanout positions %u,%u -> %u,%u (total %ux%u)\n",
++		 crtc->name, first.hline, first.vline, second.hline, second.vline,
++		 second.htotal, second.vtotal);
+ }
+ 
+ static void
+@@ -2481,7 +2518,7 @@
+ 		struct nv50_wndw *wndw = nv50_wndw(plane);
+ 		int ret = nv50_wndw_wait_armed(wndw, asyw);
+ 		if (ret)
+-			NV_ERROR(drm, "%s: timeout\n", plane->name);
++			nv50_disp_log_wndw_timeout(wndw, asyw, ret);
+ 	}
+ 
+ 	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -225,7 +225,7 @@
+ 	const int i = head->base.index;
+ 	int ret;
+ 
+-	ret = PUSH_WAIT(push, 14);
++	ret = PUSH_WAIT(push, 17);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -251,12 +251,18 @@
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY(i),
+ 		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY, HERTZ, low));
+ 
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(i),
++		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI, HERTZ, high));
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_CONFIGURATION(i),
++		  NVDEF(NVCA7D, HEAD_SET_PIXEL_CLOCK_CONFIGURATION, NOT_DRIVER, FALSE) |
++		  NVDEF(NVCA7D, HEAD_SET_PIXEL_CLOCK_CONFIGURATION, HOPPING, DISABLE) |
++		  NVDEF(NVCA7D, HEAD_SET_PIXEL_CLOCK_CONFIGURATION, HOPPING_MODE, VBLANK));
++
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX(i),
+ 		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX, HERTZ, low));
+ 
+-	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(i),
+-		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI, HERTZ, high),
+-				HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(i),
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(i),
+ 		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX, HERTZ, high));
+ 
+ 	return 0;
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+@@ -654,6 +654,13 @@
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001_FALSE          (0x00000000)
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001_TRUE           (0x00000001)
+ 
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION(a)                          (0x0000201C + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION_NOT_DRIVER                  0:0
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION_NOT_DRIVER_FALSE            (0x00000000)
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION_HOPPING                     4:4
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION_HOPPING_DISABLE             (0x00000000)
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION_HOPPING_MODE                9:8
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_CONFIGURATION_HOPPING_MODE_VBLANK         (0x00000000)
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(a)                             (0x000020C0 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_HERTZ                          3:0
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(a)                         (0x000020C4 + (a)*0x00000800)
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -552,18 +552,18 @@
+ 
+ 	drm_info(connector->dev, "%s: UHBR source payload configured, allocating receiver slots\n",
+ 		 connector->name);
++	/* The payload write clears the receiver's earlier ACT status. */
+ 	ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, NOUVEAU_DP_UHBR_SLOTS);
+-	if (!ret) {
+-		drm_info(connector->dev, "%s: UHBR receiver slots allocated, sending ACT\n",
+-			 connector->name);
+-		ret = nvif_outp_dp_send_act(&outp->outp);
+-	}
+ 	if (ret) {
+ 		nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0);
+ 		drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0);
+-		nvif_outp_dp_send_act(&outp->outp);
+-	}
+-	return ret;
++		return ret;
++	}
++
++	/* Attaching the SOR normally triggers ACT. Verify after the core update. */
++	drm_info(connector->dev, "%s: UHBR receiver slots prepared for SOR attach\n",
++		 connector->name);
++	return 0;
+ }
+ 
+ int
+@@ -593,6 +593,10 @@
+ 			if (!(outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) || pbn > aligned)
+ 				continue;
+ 
++			drm_info(connector->dev,
++				 "%s: UHBR training %d x %u Mb/s for %u kHz, %u bpc (total %ux%u)\n",
++				 connector->name, lanes, rate / 100, mode->clock, bpc,
++				 mode->htotal, mode->vtotal);
+ 			outp->dp.lt.nr = lanes;
+ 			outp->dp.lt.bw = rate;
+ 			outp->dp.lt.mst = false;
+@@ -614,22 +618,36 @@
+ }
+ 
+ int
+-nouveau_dp_uhbr_finish(struct nouveau_encoder *outp)
++nouveau_dp_uhbr_finish(struct nouveau_encoder *outp, int core_ret)
+ {
+ 	struct drm_connector *connector = &outp->conn->base;
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+-	if (outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw)) {
+-		/* If the first ACT preceded SOR attach, send it again now. */
+-		ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+-		if (ret && !nvif_outp_dp_send_act(&outp->outp))
++	if (!outp->dp.lt.nr || !drm_dp_is_uhbr_rate(outp->dp.lt.bw))
++		goto unlock;
++
++	ret = core_ret;
++	if (ret)
++		goto unlock;
++
++	ret = drm_dp_dpcd_poll_act_handled(aux, 80);
++	if (ret) {
++		drm_info(connector->dev, "%s: sending UHBR allocation ACT after SOR attach\n",
++			 connector->name);
++		ret = nvif_outp_dp_send_act(&outp->outp);
++		if (!ret)
+ 			ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+-		if (!ret)
+-			drm_info(connector->dev, "%s: DP 128b/132b active, %d x %u Mb/s\n",
+-				 connector->name, outp->dp.lt.nr, outp->dp.lt.bw / 100);
+-	}
++	}
++	if (!ret)
++		drm_info(connector->dev, "%s: DP 128b/132b active, %d x %u Mb/s\n",
++			 connector->name, outp->dp.lt.nr, outp->dp.lt.bw / 100);
++	else
++		drm_err(connector->dev, "%s: UHBR allocation ACT failed: %d\n",
++			connector->name, ret);
++
++unlock:
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ 	return ret;
+ }
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -161,7 +161,7 @@
+ bool nouveau_dp_uhbr_fits(struct nouveau_encoder *, const struct drm_display_mode *, u8 bpc);
+ int nouveau_dp_uhbr_enable(struct nouveau_encoder *, int head,
+ 			  const struct drm_display_mode *, u8 bpc);
+-int nouveau_dp_uhbr_finish(struct nouveau_encoder *);
++int nouveau_dp_uhbr_finish(struct nouveau_encoder *, int core_ret);
+ bool nouveau_dp_uhbr_prepare_disable(struct nouveau_encoder *, int head);
+ bool nouveau_dp_uhbr_complete_disable(struct nouveau_encoder *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);

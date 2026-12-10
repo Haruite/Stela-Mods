@@ -1,0 +1,94 @@
+Subject: [PATCH] drm/nouveau: program and read GB20x pixel clocks above 2.147 GHz
+
+The HEAD pixel clock methods only carry the low 31 Hz bits. Program the
+high clock methods as well and reconstruct the armed clock from both
+parts. Required for DisplayID timings with a pixel clock above 2^31 Hz.
+
+Follows the split in NVIDIA open-gpu-kernel-modules 570.144 clca7d.h
+and the upstream Nouveau GB20x high-pixel-clock change.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+index eeaeb15a..99861b46 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -219,10 +219,13 @@ headca7d_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+ 	struct nvif_push *push = &head->disp->core->chan.push;
+ 	struct nv50_head_mode *m = &asyh->mode;
++	const u64 hz = (u64)m->clock * 1000;
++	const u32 low = lower_32_bits(hz) & GENMASK(30, 0);
++	const u32 high = hz >> 31;
+ 	const int i = head->base.index;
+ 	int ret;
+ 
+-	ret = PUSH_WAIT(push, 11);
++	ret = PUSH_WAIT(push, 14);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -246,10 +249,15 @@ headca7d_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 		  NVDEF(NVCA7D, HEAD_SET_CONTROL, STRUCTURE, PROGRESSIVE));
+ 
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY(i),
+-		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY, HERTZ, m->clock * 1000));
++		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY, HERTZ, low));
+ 
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX(i),
+-		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX, HERTZ, m->clock * 1000));
++		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX, HERTZ, low));
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(i),
++		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI, HERTZ, high),
++				HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(i),
++		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX, HERTZ, high));
+ 
+ 	return 0;
+ }
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+index 0fec6fc2..bbcccc32 100644
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+@@ -653,6 +653,11 @@
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001                31:31
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001_FALSE          (0x00000000)
+ #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_MAX_ADJ1000DIV1001_TRUE           (0x00000001)
++
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(a)                             (0x000020C0 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_HERTZ                          3:0
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(a)                         (0x000020C4 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX_HERTZ                      3:0
+ #define NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS(a)                                    (0x00002030 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS_CURSOR                                2:0
+ #define NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS_CURSOR_USAGE_NONE                     (0x00000000)
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+index d0360610..649c73b3 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/gb202.c
+@@ -106,11 +106,9 @@ gb202_head_state(struct nvkm_head *head, struct nvkm_head_state *state)
+ 	data = nvkm_rd32(device, 0x682070 + hoff);
+ 	state->vblanks = (data & 0xffff0000) >> 16;
+ 	state->hblanks = (data & 0x0000ffff);
+-	/* Bit 31 is ADJ1000DIV1001, not a HERTZ bit. We don't have enough bits
+-	 * to add the full clock in hz on Blackwell (35 bits), but state->hz
+-	 * is unused and obsolete under GSP so this is fine.
+-	 */
+-	state->hz = nvkm_rd32(device, 0x68200c + hoff) & 0x7fffffff;
++	/* Bit 31 of the low method is ADJ1000DIV1001. */
++	state->hz = nvkm_rd32(device, 0x68200c + hoff) & GENMASK(30, 0);
++	state->hz |= (u64)(nvkm_rd32(device, 0x6820c0 + hoff) & GENMASK(3, 0)) << 31;
+ 
+ 	data = nvkm_rd32(device, 0x682004 + hoff);
+ 	switch ((data & 0x000000f0) >> 4) {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h
+index 5976498d..bc244b56 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/head.h
+@@ -20,7 +20,7 @@ struct nvkm_head {
+ 		u16 vsynce;
+ 		u16 vblanke;
+ 		u16 vblanks;
+-		u32 hz;
++		u64 hz;
+ 
+ 		/* Prior to GF119, these are set by the OR. */
+ 		struct {

@@ -1500,6 +1500,7 @@ fn open_gpus(
     acpi: Option<&'static aml::HostAcpi>,
     handoff: &Handoff,
     firmware: &Option<alloc::sync::Arc<stela_drivers::firmware::Catalog>>,
+    dp_uhbr: bool,
     (adapters, isa_bridges, companions): (
         Vec<stela_drivers::gpu::Adapter>,
         Vec<stela_drivers::probe::IsaBridge>,
@@ -1622,6 +1623,7 @@ fn open_gpus(
         random,
         tsc_hz,
         wall: handoff.wall,
+        dp_uhbr,
         #[cfg(feature = "nvk")]
         heap_bytes,
     };
@@ -3362,6 +3364,7 @@ fn start_devices(
                     host_acpi,
                     handoff,
                     host_firmware,
+                    options.dp_uhbr,
                     (gpus, isa_bridges, gpu_companions),
                 )
             {

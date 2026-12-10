@@ -9,6 +9,301 @@ pub(super) fn at(width: u16, height: u16, kind: u32, vrefresh: u32) -> ModeInfo 
     }
 }
 
+#[test]
+fn a_refused_rate_keeps_the_output_at_the_next_usable_rate() {
+    let mut card = Card::new(vec![
+        at(6, 4, PREFERRED, 60),
+        at(6, 4, 0, 144),
+        at(6, 4, 0, 120),
+    ]);
+    card.set_error = Some(-22);
+    let mut display = Display::take(&mut card, (6, 4)).unwrap();
+
+    assert_eq!(display.refresh_millihertz(), 120_000);
+    assert_eq!(display.refresh_rates(), [120_000, 60_000]);
+    assert_eq!(display.set_refresh(144_000), Err(Error::NoRate));
+    assert_eq!(display.drm.mode_sets, 2);
+    assert_eq!(display.drm.memory.len(), 3);
+    let listing = alloc::format!("{}", display.listings().pop().unwrap());
+    assert!(listing.contains("runs: 6x4 120"));
+    assert!(listing.contains("refused by the driver: 6x4 144"));
+    display.set_refresh(60_000).unwrap();
+    assert_eq!(display.refresh_millihertz(), 60_000);
+}
+
+#[test]
+fn a_commit_with_a_failed_link_uses_the_next_rate_at_boot() {
+    let slow = at(6, 4, PREFERRED, 144);
+    let fast = at(6, 4, 0, 240);
+    let mut card = Card::new(vec![slow, fast]);
+    card.bad_link_rate = Some(240_000);
+
+    let display = Display::take(&mut card, (6, 4)).unwrap();
+
+    assert_eq!(display.refresh_rates(), [144_000]);
+    assert_eq!(display.drm.set.unwrap().0, slow);
+    assert_eq!(display.drm.mode_sets, 3);
+}
+
+#[test]
+fn an_output_without_uhbr_uses_its_highest_rate_at_boot() {
+    let slow = ModeInfo {
+        clock: 50_000,
+        ..at(6, 4, PREFERRED, 60)
+    };
+    let fast = ModeInfo {
+        clock: 140_000,
+        ..at(6, 4, 0, 144)
+    };
+    for limit in [None, Some(0)] {
+        let mut card = Card::new(vec![slow, fast]);
+        card.legacy_dp_clock = limit;
+        let mut display = Display::take_with_timing(
+            &mut card,
+            Wanted::Native((6, 4)),
+            &|_, _, _| true,
+            InitialTiming::LegacyDpUntilFirstFrame,
+        )
+        .unwrap();
+        assert_eq!(display.drm.set.unwrap().0, fast);
+        display.set_refresh(60_000).unwrap();
+        assert_eq!(display.drm.set.unwrap().0, slow);
+    }
+}
+
+#[test]
+fn an_output_with_only_uhbr_modes_can_take_the_next_usable_rate_at_boot() {
+    let slow = ModeInfo {
+        clock: 180_000,
+        ..at(6, 4, 0, 165)
+    };
+    let fast = ModeInfo {
+        clock: 220_000,
+        ..at(6, 4, PREFERRED, 240)
+    };
+    let mut card = Card::new(vec![fast, slow]);
+    card.legacy_dp_clock = Some(160_000);
+    card.bad_link_rate = Some(240_000);
+    let display = Display::take_with_timing(
+        &mut card,
+        Wanted::Native((6, 4)),
+        &|_, _, _| true,
+        InitialTiming::LegacyDpUntilFirstFrame,
+    )
+    .unwrap();
+    assert_eq!(display.drm.set.unwrap().0, slow);
+    assert_eq!(display.refresh_rates(), [165_000]);
+}
+
+#[test]
+fn startup_refresh_requests_coalesce_until_the_first_frame() {
+    let boot = ModeInfo {
+        clock: 140_000,
+        ..at(6, 4, 0, 144)
+    };
+    let saved = ModeInfo {
+        clock: 50_000,
+        ..at(6, 4, 0, 30)
+    };
+    let fast = ModeInfo {
+        clock: 220_000,
+        ..at(6, 4, PREFERRED, 240)
+    };
+    let mut card = Card::new(vec![fast, boot, saved]);
+    card.legacy_dp_clock = Some(160_000);
+    let mut display = Display::take_with_timing(
+        &mut card,
+        Wanted::Native((6, 4)),
+        &|_, _, _| true,
+        InitialTiming::LegacyDpUntilFirstFrame,
+    )
+    .unwrap();
+
+    assert_eq!(display.drm.mode_sets, 1);
+    assert_eq!(display.drm.set.unwrap().0, boot);
+    assert_eq!(display.refresh_rates(), [240_000, 144_000, 30_000]);
+
+    display.set_refresh(240_000).unwrap();
+    assert!(!display.queued());
+    display.flush().unwrap();
+    display.set_refresh(30_000).unwrap();
+    assert_eq!(display.drm.mode_sets, 1);
+
+    display.drm.immediate = false;
+    display.present(&[0; 6 * 4 * 4]).unwrap();
+    assert!(display.queued());
+    assert_eq!(display.drm.mode_sets, 1);
+    display.drm.immediate = true;
+    display.flush().unwrap();
+    assert_eq!(display.drm.mode_sets, 2);
+    assert_eq!(display.drm.set.unwrap().0, saved);
+
+    display.set_refresh(240_000).unwrap();
+    assert_eq!(display.drm.set.unwrap().0, fast);
+}
+
+#[test]
+fn a_saved_uhbr_mode_waits_for_the_first_legacy_frame_and_recovers_from_a_failed_flip() {
+    let slow = ModeInfo {
+        clock: 1_279_880,
+        ..at(6, 4, 0, 144)
+    };
+    let fast = ModeInfo {
+        clock: 2_312_110,
+        ..at(6, 4, PREFERRED, 240)
+    };
+    let mut card = Card::new(vec![fast, slow]);
+    card.legacy_dp_clock = Some(1_440_000);
+    let mut display = Display::take_with_timing(
+        &mut card,
+        Wanted::Native((6, 4)),
+        &|_, _, _| true,
+        InitialTiming::LegacyDpUntilFirstFrame,
+    )
+    .unwrap();
+
+    assert_eq!(display.drm.set.unwrap().0, slow);
+    assert_eq!(display.refresh_rates(), [240_000, 144_000]);
+    display.set_refresh(240_000).unwrap();
+    assert_eq!(display.accepted_refresh_millihertz(), 144_000);
+    assert_eq!(display.drm.mode_sets, 1);
+    display.present(&[0; 6 * 4 * 4]).unwrap();
+    assert_eq!(display.drm.set.unwrap().0, slow);
+
+    display.set_refresh(240_000).unwrap();
+    assert_eq!(display.drm.set.unwrap().0, fast);
+    display.drm.flip_error = Some(IO_ERROR);
+    display.present(&[0; 6 * 4 * 4]).unwrap();
+    assert_eq!(display.drm.set.unwrap().0, slow);
+    assert_eq!(display.refresh_millihertz(), 144_000);
+    assert_eq!(display.take_recovered_refresh(), Some(144_000));
+    assert!(display.queued());
+    display.flush().unwrap();
+    assert!(!display.queued());
+}
+
+#[test]
+fn a_failed_uhbr_rollback_waits_for_the_connector_to_return() {
+    let slow = ModeInfo {
+        clock: 1_279_880,
+        ..at(6, 4, PREFERRED, 144)
+    };
+    let fast = ModeInfo {
+        clock: 2_312_110,
+        ..at(6, 4, 0, 240)
+    };
+    let mut card = Card::new(vec![slow, fast]);
+    card.legacy_dp_clock = Some(1_440_000);
+    let mut display = Display::take_with_timing(
+        &mut card,
+        Wanted::Native((6, 4)),
+        &|_, _, _| true,
+        InitialTiming::LegacyDpUntilFirstFrame,
+    )
+    .unwrap();
+    display.present(&[0; 6 * 4 * 4]).unwrap();
+    display.set_refresh(240_000).unwrap();
+    display.drm.flip_error = Some(IO_ERROR);
+    display.drm.bad_link_rate = Some(144_000);
+
+    assert_eq!(display.present(&[0; 6 * 4 * 4]), Err(Error::LinkFailed));
+    assert_eq!(display.take_recovered_refresh(), None);
+    let mode_sets = display.drm.mode_sets;
+    display.watch();
+    assert_eq!(display.drm.mode_sets, mode_sets);
+
+    display.drm.connected = false;
+    display.watch();
+    display.drm.bad_link_rate = None;
+    display.drm.connected = true;
+    assert_eq!(display.watch().restored, 1);
+    assert_eq!(display.drm.set.unwrap().0, slow);
+    assert_eq!(display.refresh_millihertz(), 144_000);
+    assert_eq!(display.take_recovered_refresh(), Some(144_000));
+}
+
+#[test]
+fn a_queued_uhbr_modeset_failure_republishes_the_restored_timing() {
+    let slow = ModeInfo {
+        clock: 1_279_880,
+        ..at(6, 4, PREFERRED, 144)
+    };
+    let fast = ModeInfo {
+        clock: 2_312_110,
+        ..at(6, 4, 0, 240)
+    };
+    let mut card = Card::new(vec![slow, fast]);
+    card.legacy_dp_clock = Some(1_440_000);
+    let mut display = Display::take_with_timing(
+        &mut card,
+        Wanted::Native((6, 4)),
+        &|_, _, _| true,
+        InitialTiming::LegacyDpUntilFirstFrame,
+    )
+    .unwrap();
+    display.present(&[0; 6 * 4 * 4]).unwrap();
+    display.drm.immediate = false;
+    display.drm.bad_link_rate = Some(240_000);
+    display.set_refresh(240_000).unwrap();
+    assert_eq!(display.accepted_refresh_millihertz(), 240_000);
+
+    display.drm.immediate = true;
+    assert_eq!(display.flush(), Err(Error::LinkFailed));
+    assert_eq!(display.drm.set.unwrap().0, slow);
+    assert_eq!(display.accepted_refresh_millihertz(), 144_000);
+    assert_eq!(display.take_recovered_refresh(), Some(144_000));
+}
+
+#[test]
+fn a_rate_switch_waits_for_flush_and_restores_the_active_mode_if_the_link_fails() {
+    let slow = at(6, 4, PREFERRED, 144);
+    let fast = at(6, 4, 0, 240);
+    let mut card = Card::new(vec![slow, fast]);
+    let mut display = Display::take(&mut card, (6, 4)).unwrap();
+    display.set_size((6, 4), 144_000).unwrap();
+    display.drm.immediate = false;
+    display.drm.bad_link_rate = Some(240_000);
+
+    let mode_sets = display.drm.mode_sets;
+    display.set_size((6, 4), 240_000).unwrap();
+    assert_eq!(display.drm.mode_sets, mode_sets);
+    assert!(display.queued());
+
+    display.drm.immediate = true;
+    assert_eq!(display.flush(), Err(Error::LinkFailed));
+    assert_eq!(display.refresh_millihertz(), 144_000);
+    assert_eq!(display.drm.set.unwrap().0, slow);
+    assert!(!display.queued());
+}
+
+#[test]
+fn smaller_host_modes_switch_with_the_reserved_buffers() {
+    let native = at(8, 6, PREFERRED, 144);
+    let smaller = at(6, 4, 0, 240);
+    let mut card = Card::new(vec![native, smaller, at(10, 8, 0, 120)]);
+    let mut display = Display::take(&mut card, (8, 6)).unwrap();
+    assert_eq!(
+        display.modes().collect::<Vec<_>>(),
+        [((8, 6), 144_000), ((6, 4), 240_000)]
+    );
+
+    display.drm.set_error = Some(-22);
+    assert_eq!(display.set_size((6, 4), 240_000), Err(Error::Request(-22)));
+    assert_eq!(display.size(), (8, 6));
+    assert_eq!(display.refresh_millihertz(), 144_000);
+
+    display.set_size((6, 4), 240_000).unwrap();
+    assert_eq!(display.drm.set.unwrap().0, smaller);
+    assert_eq!(display.size(), (6, 4));
+    assert_eq!(display.refresh_rates(), [240_000]);
+    assert_eq!(display.drm.memory.len(), 3);
+    assert_eq!(display.draw_rows(Some(1..2)).1, 0..4);
+    display.set_size((8, 6), 144_000).unwrap();
+    assert_eq!(display.drm.set.unwrap().0, native);
+    assert_eq!(display.size(), (8, 6));
+    assert_eq!(display.drm.memory.len(), 3);
+}
+
 /// A card with a monitor on each connector: a large one on the first that
 /// also runs the second's native size, and the second's.
 pub(super) fn two_monitors() -> Card {

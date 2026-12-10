@@ -30,7 +30,9 @@ use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::{cell::UnsafeCell, ffi::c_int, ffi::c_void, ptr::NonNull};
 use stela_contracts::refuse;
-use stela_drivers::gpu::metal::kms::{self, Display, Drm, Error as DisplayError, Watched};
+use stela_drivers::gpu::metal::kms::{
+    self, Display, Drm, Error as DisplayError, InitialTiming, Watched,
+};
 use stela_soc::machine::{MonitorId, Scanout, ScanoutFormat, ScanoutMode};
 use stela_soc::scanout::{GpuPresent, GpuStats, Layer};
 
@@ -38,6 +40,12 @@ mod composition;
 
 /// A GPU's primary node, the DRM master.
 struct Node(c_int);
+
+/// A primary node to try again when its display appears.
+struct WaitingOutput {
+    name: String,
+    fd: c_int,
+}
 
 // SAFETY: Linux's DRM ioctls honor their UAPI bounds. `client::map` retains
 // each mapping for the boot, and different dumb objects have distinct backing.
@@ -76,7 +84,7 @@ const PROBE_LOOKS: u32 = 10;
 /// shows a display in the guest's mode. Looks run on the boot CPU only,
 /// where a DRM request completes at once.
 struct KmsScanout {
-    /// The guest's mode, fixed when the DCP was placed.
+    /// The guest's active mode.
     mode: ScanoutMode,
     refresh_millihertz: u32,
     size_mm: Option<(u32, u32)>,
@@ -86,7 +94,7 @@ struct KmsScanout {
     /// The GPU showing the display, and the display.
     display: Option<(String, Display<Node>)>,
     /// Without a display: the GPUs' open nodes to look on.
-    waiting: Vec<(String, c_int)>,
+    waiting: Vec<WaitingOutput>,
     /// A frame was presented: a display taken later shows the guest's
     /// frames rather than Stela's console.
     presented: bool,
@@ -196,19 +204,78 @@ impl Scanout for KmsScanout {
         }
     }
 
+    fn display_modes(&self) -> Vec<(ScanoutMode, u32)> {
+        let Some((_, display)) = &self.display else {
+            return alloc::vec![(self.mode, self.refresh_millihertz)];
+        };
+        display
+            .modes()
+            .map(|((width, height), rate)| {
+                (
+                    ScanoutMode {
+                        width,
+                        height,
+                        ..self.mode
+                    },
+                    rate,
+                )
+            })
+            .collect()
+    }
+
+    fn set_display_mode(&mut self, mode: ScanoutMode, millihertz: u32) -> Result<u32> {
+        if mode.format != self.mode.format {
+            return Err(refuse!("the scanout cannot change its pixel format"));
+        }
+        if mode == self.mode {
+            self.set_refresh(millihertz)?;
+            return Ok(self.refresh_millihertz);
+        }
+        let Some((name, display)) = &mut self.display else {
+            return Err(refuse!("no GPU display runs the guest's mode"));
+        };
+        display
+            .set_size((mode.width, mode.height), millihertz)
+            .map_err(|reason| {
+                refuse!(
+                    "the GPU's display refused {width}x{height} at {millihertz} mHz: {error}",
+                    width = mode.width,
+                    height = mode.height,
+                    millihertz = millihertz,
+                    error = format!("{reason:?}")
+                )
+            })?;
+        self.mode = mode;
+        self.refresh_millihertz = millihertz;
+        self.vblank_tsc = None;
+        self.composition.discard_frame();
+        output::arguments(format_args!(
+            "GPU {name}: display runs {}x{} at {millihertz} mHz\n",
+            mode.width, mode.height,
+        ));
+        Ok(millihertz)
+    }
+
     /// Where a request must wait, the next flush on the boot CPU sets the
     /// mode; the vblanks take the new period at once.
     fn set_refresh(&mut self, millihertz: u32) -> Result<()> {
-        let Some((_, display)) = &mut self.display else {
+        let Some((name, display)) = &mut self.display else {
             return Err(refuse!("no GPU display runs the guest's mode"));
         };
         display.set_refresh(millihertz).map_err(|error| {
             refuse!(
                 "the GPU's display refused {millihertz} mHz: {error}",
+                millihertz = millihertz,
                 error = format!("{error:?}")
             )
         })?;
-        self.refresh_millihertz = millihertz;
+        let accepted = display.accepted_refresh_millihertz();
+        if accepted != millihertz {
+            output::arguments(format_args!(
+                "GPU {name}: keeping {accepted} mHz for the startup request of {millihertz} mHz\n"
+            ));
+        }
+        self.refresh_millihertz = accepted;
         // The blank read before runs on the old period.
         self.vblank_tsc = None;
         Ok(())
@@ -240,6 +307,17 @@ impl Scanout for KmsScanout {
         }
         self.look();
         Ok(())
+    }
+
+    fn take_recovered_refresh(&mut self) -> Option<u32> {
+        let (name, display) = self.display.as_mut()?;
+        let rate = display.take_recovered_refresh()?;
+        self.refresh_millihertz = rate;
+        self.vblank_tsc = None;
+        output::arguments(format_args!(
+            "GPU {name}: restored {rate} mHz after UHBR scanout failed\n"
+        ));
+        Some(rate)
     }
 
     /// Display sleep turns the outputs off, and a wake lights them again;
@@ -329,16 +407,16 @@ impl KmsScanout {
     fn attach(&mut self, probe: bool) {
         let wanted = (self.mode.width, self.mode.height);
         let mut index = 0;
-        while let Some((name, fd)) = self.waiting.get(index) {
-            let fd = *fd;
+        while let Some(&WaitingOutput { ref name, fd }) = self.waiting.get(index) {
             if !probe && kms::detected(&mut Node(fd)) != Ok(true) {
                 index += 1;
                 continue;
             }
-            match Display::take_fitting(
+            match Display::take_with_timing(
                 Node(fd),
                 kms::Wanted::Size(wanted),
                 &stela_soc::dcp::modes::advertisable,
+                InitialTiming::LegacyDpUntilFirstFrame,
             ) {
                 Ok(mut display) if display.size() == wanted => {
                     output::arguments(format_args!("GPU {name}: display detected after start\n"));
@@ -353,9 +431,9 @@ impl KmsScanout {
                         false => crate::status::take_screen(Some(screen)),
                     }
                     self.blank = self.presented;
-                    let (name, _) = self.waiting.swap_remove(index);
-                    for (_, fd) in self.waiting.drain(..) {
-                        client::close_descriptor(fd);
+                    let name = self.waiting.swap_remove(index).name;
+                    for output in self.waiting.drain(..) {
+                        client::close_descriptor(output.fd);
                     }
                     self.display = Some((name, display));
                     self.reported = false;
@@ -531,7 +609,7 @@ struct Taken(UnsafeCell<Displays>);
 
 /// The display a GPU took with that GPU's name, and the named nodes of the
 /// GPUs still without one.
-type Displays = (Option<(String, Display<Node>)>, Vec<(String, c_int)>);
+type Displays = (Option<(String, Display<Node>)>, Vec<WaitingOutput>);
 
 // SAFETY: only the boot CPU's start reaches it, once each way.
 unsafe impl Sync for Taken {}
@@ -625,13 +703,14 @@ pub(in crate::engine) fn take(
                 pause();
                 continue;
             }
-            match Display::take_fitting(
+            match Display::take_with_timing(
                 Node(fd),
                 match size {
                     Some(size) => kms::Wanted::Size(size),
                     None => kms::Wanted::Native(wanted),
                 },
                 &stela_soc::dcp::modes::advertisable,
+                InitialTiming::LegacyDpUntilFirstFrame,
             ) {
                 Err(DisplayError::NoOutput) if patient => pause(),
                 result => break (result, absent),
@@ -670,6 +749,12 @@ pub(in crate::engine) fn take(
                     ));
                 }
                 report_ports(name, &display);
+                if let Some(edid) = display.edid() {
+                    output::arguments(format_args!(
+                        "GPU {name}: active output EDID is {} bytes\n",
+                        edid.len()
+                    ));
+                }
                 // A GPU that serves no Metal device shows what another
                 // draws: the display is wired to it (a laptop's panel on its
                 // integrated GPU), and each frame is copied into its buffer.
@@ -688,8 +773,8 @@ pub(in crate::engine) fn take(
                 report_outputs(name, &display);
                 report_listings(name, &mut display);
                 crate::status::take_screen(Some(screen(&display)));
-                for (_, fd) in waiting.drain(..) {
-                    client::close_descriptor(fd);
+                for output in waiting.drain(..) {
+                    client::close_descriptor(output.fd);
                 }
                 *taken = Some((name.clone(), display));
                 return;
@@ -708,7 +793,10 @@ pub(in crate::engine) fn take(
                         "GPU {name}: outputs unreadable: {error:?}\n"
                     )),
                 }
-                waiting.push((name.clone(), fd));
+                waiting.push(WaitingOutput {
+                    name: name.clone(),
+                    fd,
+                });
             }
         }
     }

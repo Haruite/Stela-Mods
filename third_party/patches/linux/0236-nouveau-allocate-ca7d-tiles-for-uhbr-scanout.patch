@@ -1,0 +1,420 @@
+Subject: drm/nouveau: allocate two CA7D scanout tiles for high-bandwidth DP
+
+Read the display engine's tile and physical-window capability masks.
+Where an unscaled SST mode needs UHBR, prefer a second tile and its
+physical windows to share the raster and scanout workload.
+
+Preserve the default tile and two logical windows per head. Borrow an
+inactive head's matching physical resources only where both groups
+support multi-tile. Plan allocations under the CRTC locks, release old
+assignments before borrowing new resources, and split the visible raster
+across the assigned tiles. A modeset that would take a tile reserved by
+an independent active output can choose a different CRTC.
+
+Reference: https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/nvidia-modeset/src/nvkms-evo4.c
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -12,12 +12,15 @@
+ 	struct list_head outp;
+ 	bool lock_core;
+ 	bool flush_disable;
++	bool set_tiles;
++	int tile_error;
+ };
+ 
+ #define nv50_head_atom(p) container_of((p), struct nv50_head_atom, state)
+ 
+ struct nv50_head_atom {
+ 	struct drm_crtc_state state;
++	u8 extra_tile_mask;
+ 
+ 	struct {
+ 		u32 mask;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/core.h b/drivers/gpu/drm/nouveau/dispnv50/core.h
+--- a/drivers/gpu/drm/nouveau/dispnv50/core.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/core.h
+@@ -4,6 +4,8 @@
+ #include "atom.h"
+ #include "crc.h"
+ #include <nouveau_encoder.h>
++
++#define NV50_CA7D_HEADS 4
+ 
+ struct nv50_core {
+ 	const struct nv50_core_func *func;
+@@ -12,6 +14,8 @@
+ 	struct nv50_dmac chan;
+ 
+ 	bool assign_windows;
++	u8 multi_tile_heads;
++	u8 extra_tile_mask[NV50_CA7D_HEADS];
+ };
+ 
+ int nv50_core_new(struct nouveau_drm *, struct nv50_core **);
+@@ -25,6 +29,9 @@
+ 	int (*ntfy_wait_done)(struct nouveau_bo *, u32 offset,
+ 			      struct nvif_device *);
+ 	int (*update)(struct nv50_core *, u32 *interlock, bool ntfy);
++	int (*check_tiles)(struct nv50_core *, struct drm_atomic_commit *);
++	/* Positive when a core update is needed, negative on error. */
++	int (*set_tiles)(struct nv50_core *, struct drm_atomic_commit *);
+ 
+ 	struct {
+ 		int (*owner)(struct nv50_core *);
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/head.c b/drivers/gpu/drm/nouveau/dispnv50/head.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/head.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/head.c
+@@ -473,6 +473,7 @@
+ 	if (!(asyh = kmalloc_obj(*asyh)))
+ 		return NULL;
+ 	__drm_atomic_helper_crtc_duplicate_state(crtc, &asyh->state);
++	asyh->extra_tile_mask = armh->extra_tile_mask;
+ 	asyh->wndw = armh->wndw;
+ 	asyh->view = armh->view;
+ 	asyh->mode = armh->mode;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -247,9 +247,14 @@
+ 	const u32 high = hz >> 31;
+ 	const u32 width = m->h.blanks - m->h.blanke;
+ 	const int i = head->base.index;
+-	int ret;
+-
+-	ret = PUSH_WAIT(push, 21);
++	const unsigned long tiles = BIT(i) | asyh->extra_tile_mask;
++	const unsigned int count = hweight_long(tiles);
++	const u32 width_per_tile = DIV_ROUND_UP(width, count);
++	unsigned int tile;
++	u32 start = 0;
++	int ret;
++
++	ret = PUSH_WAIT(push, 19 + 2 * count);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -274,10 +279,14 @@
+ 
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_MIN_FRAME_IDLE(i), headca7d_frame_idle(asyh));
+ 
+-	/* Each head uses its fixed tile, which spans the full visible raster. */
+-	PUSH_MTHD(push, NVCA7D, TILE_SET_TILE_SIZE(i),
+-		  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, START, 0) |
+-		  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, WIDTH, width));
++	for_each_set_bit(tile, &tiles, BITS_PER_LONG) {
++		u32 tile_width = min(width_per_tile, width - start);
++
++		PUSH_MTHD(push, NVCA7D, TILE_SET_TILE_SIZE(tile),
++			  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, START, start) |
++			  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, WIDTH, tile_width));
++		start += tile_width;
++	}
+ 
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY(i),
+ 		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY, HERTZ, low));
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+@@ -5,9 +5,13 @@
+ #include "core.h"
+ #include "head.h"
+ 
++#include <drm/drm_atomic.h>
++#include <drm/drm_print.h>
++
+ #include <nvif/class.h>
+ #include <nvif/pushc97b.h>
+ 
++#include <nvhw/class/clca73.h>
+ #include <nvhw/class/clca7d.h>
+ 
+ #include <nouveau_bo.h>
+@@ -67,7 +71,7 @@
+ coreca7d_init(struct nv50_core *core)
+ {
+ 	struct nvif_push *push = &core->chan.push;
+-	const u32 windows = 8, heads = 4;
++	const u32 heads = NV50_CA7D_HEADS, windows = heads * 2;
+ 	int ret, i;
+ 
+ 	ret = PUSH_WAIT(push, windows * 6 + heads * 6);
+@@ -101,18 +105,205 @@
+ 		PUSH_MTHD(push, NVCA7D, TILE_SET_TILE_SIZE(i), 0);
+ 	}
+ 
++	memset(core->extra_tile_mask, 0, sizeof(core->extra_tile_mask));
+ 	core->assign_windows = true;
+ 	return PUSH_KICK(push);
++}
++
++static int
++coreca7d_caps_init(struct nouveau_drm *drm, struct nv50_disp *disp)
++{
++	struct nv50_core *core = disp->core;
++	u32 sys_cap, windows, tiles;
++	int head, ret;
++
++	ret = corec37d_caps_init(drm, disp);
++	if (ret)
++		return ret;
++
++	sys_cap = nvif_rd32(&disp->caps, NVCA73_SYS_CAPC);
++	tiles = NVVAL_GET(sys_cap, NVCA73, SYS_CAPC, TILE_EXISTS) &
++		NVVAL_GET(sys_cap, NVCA73, SYS_CAPC, TILE_SUPPORT_MULTI_TILE);
++	windows = nvif_rd32(&disp->caps, NVCA73_SYS_CAPB) &
++		  nvif_rd32(&disp->caps, NVCA73_IHUB_COMMON_CAPF);
++
++	for (head = 0; head < NV50_CA7D_HEADS; head++) {
++		u32 pair = GENMASK(1, 0) << (2 * head);
++
++		if ((tiles & BIT(head)) && (windows & pair) == pair)
++			core->multi_tile_heads |= BIT(head);
++	}
++
++	drm_info(drm->dev, "CA7D multi-tile resources: tiles %#x, physical windows %#x, paired heads %#x\n",
++		 tiles, windows, core->multi_tile_heads);
++	return 0;
++}
++
++static bool
++coreca7d_can_split(struct nv50_head_atom *asyh)
++{
++	struct drm_encoder *encoder = nv50_head_atom_get_encoder(asyh);
++	const struct drm_display_mode *mode = &asyh->state.adjusted_mode;
++	struct nouveau_encoder *outp;
++
++	/* These modes can use tiles without an output scaler or DSC. */
++	if (!encoder || encoder->encoder_type == DRM_MODE_ENCODER_DPMST ||
++	    asyh->view.iW != asyh->view.oW || asyh->view.iH != asyh->view.oH ||
++	    mode->hdisplay < 2)
++		return false;
++
++	outp = nouveau_encoder(encoder);
++	return outp->dcb && outp->dcb->type == DCB_OUTPUT_DP &&
++	       mode->clock > nouveau_dp_legacy_clock_limit(outp) &&
++	       nouveau_dp_uhbr_fits(outp, mode, asyh->or.bpc);
++}
++
++static int
++coreca7d_check_tiles(struct nv50_core *core, struct drm_atomic_commit *state)
++{
++	struct nv50_atom *atom = nv50_atom(state);
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	u8 active_heads = 0, free_tiles;
++	bool modeset = core->assign_windows;
++	int i;
++
++	atom->set_tiles = false;
++	atom->tile_error = 0;
++	if (hweight8(core->multi_tile_heads) < 2)
++		return 0;
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i)
++		modeset |= drm_atomic_crtc_needs_modeset(crtc_state);
++	if (!modeset)
++		return 0;
++
++	/* Lock every head while reserving tiles shared between them. */
++	drm_for_each_crtc(crtc, state->dev) {
++		crtc_state = drm_atomic_get_crtc_state(state, crtc);
++		if (IS_ERR(crtc_state))
++			return PTR_ERR(crtc_state);
++		if (crtc_state->enable)
++			active_heads |= BIT(nv50_head(crtc)->base.index);
++	}
++	free_tiles = core->multi_tile_heads & ~active_heads;
++
++	/* In-use allocations stay with heads that are not being modeset. */
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		struct nv50_head_atom *asyh = nv50_head_atom(crtc_state);
++
++		if (!crtc_state->active || drm_atomic_crtc_needs_modeset(crtc_state)) {
++			asyh->extra_tile_mask = 0;
++			continue;
++		}
++		if (asyh->extra_tile_mask & ~free_tiles)
++			return -ENOSPC;
++		free_tiles &= ~asyh->extra_tile_mask;
++	}
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		struct nv50_head_atom *asyh = nv50_head_atom(crtc_state);
++		unsigned int head = nv50_head(crtc)->base.index;
++
++		if (!crtc_state->active || !drm_atomic_crtc_needs_modeset(crtc_state) ||
++		    !(core->multi_tile_heads & BIT(head)) || !free_tiles ||
++		    !coreca7d_can_split(asyh))
++			continue;
++
++		/* Keep the lower-numbered inactive heads free for new outputs. */
++		asyh->extra_tile_mask = BIT(__fls(free_tiles));
++		free_tiles &= ~asyh->extra_tile_mask;
++	}
++
++	atom->set_tiles = true;
++	atom->lock_core = true;
++	return 0;
++}
++
++static void
++coreca7d_map_tiles(struct nvif_push *push, unsigned int head, u8 tiles)
++{
++	unsigned int layer;
++	u32 windows = 0;
++
++	if (tiles) {
++		unsigned long mask = tiles;
++		unsigned int tile;
++
++		for_each_set_bit(tile, &mask, NV50_CA7D_HEADS)
++			windows |= BIT(2 * tile);
++	}
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_TILE_MASK(head), tiles);
++	for (layer = 0; layer < 2; layer++)
++		PUSH_MTHD(push, NVCA7D, WINDOW_SET_PHYSICAL(2 * head + layer),
++			  windows << layer);
++}
++
++static int
++coreca7d_set_tiles(struct nv50_core *core, struct drm_atomic_commit *state)
++{
++	struct nvif_push *push = &core->chan.push;
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	u8 desired[NV50_CA7D_HEADS] = {};
++	unsigned int head, needs = 0;
++	int i, ret;
++
++	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
++		head = nv50_head(crtc)->base.index;
++		if (head < ARRAY_SIZE(desired))
++			desired[head] = nv50_head_atom(crtc_state)->extra_tile_mask;
++	}
++
++	for (head = 0; head < ARRAY_SIZE(desired); head++) {
++		u8 old = core->extra_tile_mask[head];
++
++		if (old != desired[head])
++			needs += !!old + !!desired[head];
++	}
++	if (!needs)
++		return 0;
++
++	/* Each transition writes the head and two windows of two heads. */
++	ret = PUSH_WAIT(push, needs * 12);
++	if (ret)
++		return ret;
++
++	/* Release every old allocation before assigning its tile elsewhere. */
++	for (head = 0; head < ARRAY_SIZE(desired); head++) {
++		u8 old = core->extra_tile_mask[head];
++
++		if (old && old != desired[head]) {
++			coreca7d_map_tiles(push, head, BIT(head));
++			coreca7d_map_tiles(push, __ffs(old), old);
++		}
++	}
++
++	for (head = 0; head < ARRAY_SIZE(desired); head++) {
++		u8 extra = desired[head];
++
++		if (extra && extra != core->extra_tile_mask[head]) {
++			coreca7d_map_tiles(push, __ffs(extra), 0);
++			coreca7d_map_tiles(push, head, BIT(head) | extra);
++			drm_info(state->dev, "head-%u: CA7D dual-tile scanout mask %#x\n",
++				 head, (unsigned int)BIT(head) | extra);
++		}
++	}
++	memcpy(core->extra_tile_mask, desired, sizeof(desired));
++	return 1;
+ }
+ 
+ static const struct nv50_core_func
+ coreca7d = {
+ 	.init = coreca7d_init,
+ 	.ntfy_init = corec37d_ntfy_init,
+-	.caps_init = corec37d_caps_init,
++	.caps_init = coreca7d_caps_init,
+ 	.caps_class = GB202_DISP_CAPS,
+ 	.ntfy_wait_done = corec37d_ntfy_wait_done,
+ 	.update = coreca7d_update,
++	.check_tiles = coreca7d_check_tiles,
++	.set_tiles = coreca7d_set_tiles,
+ 	.wndw.owner = corec37d_wndw_owner,
+ 	.head = &headca7d,
+ 	.sor = &sorc37d,
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2214,7 +2214,7 @@
+ 				if (nv_encoder->dcb->type == DCB_OUTPUT_DP) {
+ 					struct nouveau_connector *conn = nv_encoder->conn;
+ 					struct drm_connector_state *conn_state;
+-					int output_ret = update_ret ?: ret;
++					int output_ret = atom->tile_error ?: update_ret ?: ret;
+ 
+ 					conn_state = drm_atomic_get_new_connector_state(state,
+ 											&conn->base);
+@@ -2385,7 +2385,9 @@
+ 		return false;
+ 
+ 	for_each_new_crtc_in_state(&atom->state, crtc, crtc_state, i) {
+-		if (crtc != conn_state->crtc)
++		if (crtc != conn_state->crtc &&
++		    (drm_atomic_crtc_needs_modeset(crtc_state) || crtc_state->planes_changed ||
++		     nv50_head_atom(crtc_state)->set.mask))
+ 			return false;
+ 	}
+ 
+@@ -2484,6 +2486,17 @@
+ 	if (flushed)
+ 		nv50_crc_atomic_release_notifier_contexts(state);
+ 	nv50_crc_atomic_init_notifier_contexts(state);
++
++	if (atom->set_tiles) {
++		int result = core->func->set_tiles(core, state);
++
++		if (result > 0)
++			interlock[NV50_DISP_INTERLOCK_CORE] = 1;
++		else if (result < 0) {
++			atom->tile_error = result;
++			drm_err(dev, "Could not program display tile mapping: %d\n", result);
++		}
++	}
+ 
+ 	/* Update output path(s). */
+ 	list_for_each_entry(outp, &atom->outp, head) {
+@@ -2860,6 +2873,12 @@
+ 	ret = drm_dp_mst_atomic_check(state);
+ 	if (ret)
+ 		return ret;
++
++	if (core->func->check_tiles) {
++		ret = core->func->check_tiles(core, state);
++		if (ret)
++			return ret;
++	}
+ 
+ 	nv50_crc_atomic_check_outp(atom);
+ 
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clca73.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clca73.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clca73.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef __NVHW_CLASS_CA73_H__
++#define __NVHW_CLASS_CA73_H__
++
++#define NVCA73_SYS_CAPB                                          0x00000004
++#define NVCA73_SYS_CAPC                                          0x00000020
++#define NVCA73_SYS_CAPC_TILE_EXISTS                                     7:0
++#define NVCA73_SYS_CAPC_TILE_SUPPORT_MULTI_TILE                        15:8
++#define NVCA73_IHUB_COMMON_CAPF                                  0x00000028
++
++#endif
+

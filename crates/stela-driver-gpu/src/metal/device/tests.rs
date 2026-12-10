@@ -5011,13 +5011,22 @@ fn a_held_queue_does_not_mark_iosurface_rows_current_for_another_queue() {
 
     read(&mut device, 1, 3);
     assert_eq!(device.backend().submissions.len(), submitted + 1);
-    assert!(refreshed(&mut device), "the held queue has not copied seed 3");
+    assert!(
+        refreshed(&mut device),
+        "the held queue has not copied seed 3"
+    );
     read(&mut device, 1, 3);
     assert!(!refreshed(&mut device), "the submitted copy is cached");
 
     device.set_signaled_value(event, 1).unwrap();
+    assert!(
+        refreshed(&mut device),
+        "the held queue keeps its own refresh"
+    );
+    // The released queue still has submissions on the late timeline.
+    device.backend().finish();
+    device.poll().unwrap();
     assert!(!device.holds());
-    assert!(refreshed(&mut device), "the held queue keeps its own refresh");
 }
 
 /// Two queues whose waits each need the other's held segment stay held:

@@ -1,0 +1,62 @@
+Subject: drm/nouveau: clear a sink's DSC decoder for uncompressed UHBR SST
+
+Link training does not program the sink's DSC decoder. Before an
+uncompressed stream is attached, make sure the decoder is disabled
+on a sink that advertises DSC decompression. Preserve the unrelated
+bits in DP_DSC_ENABLE. Record the decoder state for black-screen
+diagnostics.
+
+Reference: https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/common/displayport/src/dp_connectorimpl2x.cpp
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -573,6 +573,30 @@
+ }
+ 
+ static int
++nouveau_dp_uhbr_uncompressed(struct nouveau_encoder *outp)
++{
++	struct drm_connector *connector = &outp->conn->base;
++	struct drm_dp_aux *aux = &outp->conn->aux;
++	u8 caps, dsc;
++	int ret;
++
++	if (drm_dp_dpcd_read_byte(aux, DP_DSC_SUPPORT, &caps) ||
++	    !(caps & DP_DSC_DECOMPRESSION_IS_SUPPORTED))
++		return 0;
++
++	ret = drm_dp_dpcd_read_byte(aux, DP_DSC_ENABLE, &dsc);
++	if (ret)
++		return ret;
++
++	drm_info(connector->dev, "%s: UHBR sink DSC enable state %#x for uncompressed SST\n",
++		 connector->name, dsc);
++	if (!(dsc & DP_DECOMPRESSION_EN))
++		return 0;
++
++	return drm_dp_dpcd_write_byte(aux, DP_DSC_ENABLE, dsc & ~DP_DECOMPRESSION_EN);
++}
++
++static int
+ nouveau_dp_uhbr_payload(struct nouveau_encoder *outp, int head, u32 pbn,
+ 		       struct nouveau_dp_uhbr_slots payload, u32 hblanksym)
+ {
+@@ -639,10 +663,14 @@
+ 			outp->dp.lt.nr = lanes;
+ 			outp->dp.lt.bw = rate;
+ 			outp->dp.lt.mst = false;
+-			if (nouveau_dp_train_link(outp, false))
+-				ret = nouveau_dp_uhbr_payload(outp, head, pbn, payload, hblanksym);
+-			else
++			if (nouveau_dp_train_link(outp, false)) {
++				ret = nouveau_dp_uhbr_uncompressed(outp);
++				if (!ret)
++					ret = nouveau_dp_uhbr_payload(outp, head, pbn, payload,
++								      hblanksym);
++			} else {
+ 				ret = -EIO;
++			}
+ 			if (!ret)
+ 				goto done;
+ 

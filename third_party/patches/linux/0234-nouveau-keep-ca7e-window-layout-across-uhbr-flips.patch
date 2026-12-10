@@ -1,0 +1,116 @@
+Subject: drm/nouveau: keep the CA7E window layout across UHBR flips
+
+After an UHBR modeset, the initial window notifier can complete even
+when a subsequent framebuffer flip stalls. Keep the running layout for
+CA7E primary flips when the head, format, image storage and rectangles
+are identical. Submit the new address, present control and notifier
+with the same interlock as before. Program the complete window when
+the mode or its image layout changes.
+
+Log the address-only path if a notifier stalls so it can be told apart
+from a full image reconfiguration.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/atom.h b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+--- a/drivers/gpu/drm/nouveau/dispnv50/atom.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/atom.h
+@@ -229,6 +229,7 @@
+ 		u8  interval:4;
+ 
+ 		u8  colorspace:2;
++		bool reuse_layout;
+ 		u8  format;
+ 		u8  kind:7;
+ 		u8  layout:1;
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/wndwca7e.c b/drivers/gpu/drm/nouveau/dispnv50/wndwca7e.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/wndwca7e.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/wndwca7e.c
+@@ -4,6 +4,9 @@
+  */
+ #include "wndw.h"
+ #include "atom.h"
++#include "head.h"
++
++#include <drm/drm_atomic.h>
+ 
+ #include <nvif/pushc97b.h>
+ 
+@@ -44,7 +47,7 @@
+ 	else
+ 		kind = NVCA7E_SET_SURFACE_ADDRESS_LO_ISO_KIND_PITCH;
+ 
+-	ret = PUSH_WAIT(push, 17);
++	ret = PUSH_WAIT(push, asyw->image.reuse_layout ? 6 : 17);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -60,6 +63,9 @@
+ 		  NVVAL(NVCA7E, SET_PRESENT_CONTROL, MIN_PRESENT_INTERVAL, asyw->image.interval) |
+ 		  NVVAL(NVCA7E, SET_PRESENT_CONTROL, BEGIN_MODE, asyw->image.mode) |
+ 		  NVDEF(NVCA7E, SET_PRESENT_CONTROL, TIMESTAMP_MODE, DISABLE));
++
++	if (asyw->image.reuse_layout)
++		return 0;
+ 
+ 	PUSH_MTHD(push, NVCA7E, SET_SIZE,
+ 		  NVVAL(NVCA7E, SET_SIZE, WIDTH, asyw->image.w) |
+@@ -212,9 +218,47 @@
+ 	DRM_FORMAT_MOD_INVALID
+ };
+ 
++static int
++wndwca7e_acquire(struct nv50_wndw *wndw, struct nv50_wndw_atom *asyw,
++		struct nv50_head_atom *asyh)
++{
++	const struct nv50_wndw_atom *armw = nv50_wndw_atom(wndw->plane.state);
++	const struct drm_plane_state *old = &armw->state;
++	const struct drm_plane_state *new = &asyw->state;
++	struct nv50_head *head = nv50_head(asyh->state.crtc);
++	int ret;
++
++	asyw->image.reuse_layout = false;
++	ret = wndwc37e_acquire(wndw, asyw, asyh);
++	if (ret || !asyw->set.image || !armw->visible || !new->visible ||
++	    old->crtc != new->crtc || wndw->plane.type != DRM_PLANE_TYPE_PRIMARY ||
++	    drm_atomic_crtc_needs_modeset(&asyh->state) ||
++	    !READ_ONCE(head->uhbr_active))
++		return ret;
++
++	/*
++	 * Keep the active image geometry across flips of identically
++	 * formatted buffers. Changing an address still needs the present
++	 * control and notifier, but no new window layout.
++	 */
++	asyw->image.reuse_layout =
++		armw->image.format == asyw->image.format &&
++		armw->image.kind == asyw->image.kind &&
++		armw->image.blockh == asyw->image.blockh &&
++		armw->image.w == asyw->image.w &&
++		armw->image.h == asyw->image.h &&
++		armw->image.blocks[0] == asyw->image.blocks[0] &&
++		armw->image.pitch[0] == asyw->image.pitch[0] &&
++		old->src_x == new->src_x && old->src_y == new->src_y &&
++		old->src_w == new->src_w && old->src_h == new->src_h &&
++		old->crtc_w == new->crtc_w && old->crtc_h == new->crtc_h;
++
++	return 0;
++}
++
+ static const struct nv50_wndw_func
+ wndwca7e = {
+-	.acquire = wndwc37e_acquire,
++	.acquire = wndwca7e_acquire,
+ 	.release = wndwc37e_release,
+ 	.ntfy_set = wndwca7e_ntfy_set,
+ 	.ntfy_clr = wndwca7e_ntfy_clr,
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2264,6 +2264,8 @@
+ 
+ 	NV_ERROR(drm, "%s: notifier timeout %d, status %#x\n", plane->name, error,
+ 		 nouveau_bo_rd32(disp->sync, asyw->ntfy.offset / 4));
++	if (asyw->image.reuse_layout)
++		NV_ERROR(drm, "%s: UHBR address-only flip stalled\n", plane->name);
+ 
+ 	if (!crtc || crtc->primary != plane || wndw->interlock.type != NV50_DISP_INTERLOCK_WNDW)
+ 		return;

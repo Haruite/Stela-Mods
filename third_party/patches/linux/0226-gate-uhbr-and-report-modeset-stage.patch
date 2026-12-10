@@ -1,0 +1,150 @@
+Subject: drm/nouveau: opt in to UHBR and diagnose core timeouts
+
+Keep the established DisplayPort path as the default while display core
+timeouts during UHBR modesets are being investigated. Enable the experimental
+rates and the extra firmware capability query with nouveau.config=NvDpUhbr=1.
+
+Identify which core update timed out and propagate firmware transport
+failures without reading a missing reply.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2138,7 +2138,8 @@
+  *****************************************************************************/
+ 
+ static void
+-nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock)
++nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock,
++			     const char *phase)
+ {
+ 	struct drm_dp_mst_topology_mgr *mgr;
+ 	struct drm_dp_mst_topology_state *mst_state;
+@@ -2162,7 +2163,7 @@
+ 	core->func->update(core, interlock, true);
+ 	if (core->func->ntfy_wait_done(disp->sync, NV50_DISP_CORE_NTFY,
+ 				       disp->core->chan.base.device))
+-		NV_ERROR(drm, "core notifier timeout\n");
++		NV_ERROR(drm, "core notifier timeout while %s\n", phase);
+ 
+ 	for_each_new_mst_mgr_in_state(state, mgr, mst_state, i) {
+ 		mstm = nv50_mstm(mgr);
+@@ -2308,7 +2309,7 @@
+ 	if (interlock[NV50_DISP_INTERLOCK_CORE]) {
+ 		if (atom->flush_disable) {
+ 			nv50_disp_atomic_commit_wndw(state, interlock);
+-			nv50_disp_atomic_commit_core(state, interlock);
++			nv50_disp_atomic_commit_core(state, interlock, "disabling outputs");
+ 			memset(interlock, 0x00, sizeof(interlock));
+ 
+ 			flushed = true;
+@@ -2370,7 +2371,7 @@
+ 	 */
+ 	if (core->assign_windows) {
+ 		core->func->wndw.owner(core);
+-		nv50_disp_atomic_commit_core(state, interlock);
++		nv50_disp_atomic_commit_core(state, interlock, "assigning windows");
+ 		core->assign_windows = false;
+ 		interlock[NV50_DISP_INTERLOCK_CORE] = 0;
+ 	}
+@@ -2424,7 +2425,7 @@
+ 		    interlock[NV50_DISP_INTERLOCK_OVLY] ||
+ 		    interlock[NV50_DISP_INTERLOCK_WNDW] ||
+ 		    !atom->state.legacy_cursor_update)
+-			nv50_disp_atomic_commit_core(state, interlock);
++			nv50_disp_atomic_commit_core(state, interlock, "applying the display update");
+ 		else
+ 			disp->core->func->update(disp->core, interlock, false);
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -643,8 +643,8 @@
+ 		if (!ret)
+ 			ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0);
+ 		if (ret)
+-			drm_dbg_kms(aux->drm_dev, "%s: UHBR payload deallocation failed: %d\n",
+-				    outp->conn->base.name, ret);
++			drm_info(aux->drm_dev, "%s: UHBR payload deallocation failed: %d\n",
++				 outp->conn->base.name, ret);
+ 	}
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ 	return active;
+@@ -664,8 +664,8 @@
+ 		if (!ret)
+ 			ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+ 		if (ret)
+-			drm_dbg_kms(aux->drm_dev, "%s: UHBR deallocation ACT failed: %d\n",
+-				    outp->conn->base.name, ret);
++			drm_info(aux->drm_dev, "%s: UHBR deallocation ACT failed: %d\n",
++				 outp->conn->base.name, ret);
+ 		outp->dp.lt.nr = 0;
+ 	}
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1000,6 +1000,9 @@
+ 		ctrl->data = data;
+ 
+ 		ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++		if (!ctrl)
++			return ret ?: -EIO;
++
+ 		if ((ret == -EAGAIN || ret == -EBUSY) && ctrl->retryTimeMs) {
+ 			/*
+ 			 * Device (likely an eDP panel) isn't ready yet, wait for the time specified
+@@ -1111,6 +1114,9 @@
+ 		memcpy(ctrl->data, data, size);
+ 
+ 		ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++		if (!ctrl)
++			return ret ?: -EIO;
++
+ 		if ((ret == -EAGAIN || ret == -EBUSY) && ctrl->retryTimeMs) {
+ 			/*
+ 			 * Device (likely an eDP panel) isn't ready yet, wait for the time specified
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -212,6 +212,8 @@
+ 	};
+ 
+ 	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++	if (!ctrl)
++		return ret ?: -EIO;
+ 	if (ctrl->err || ret) {
+ 		OUTP_DBG(outp, "UHBR command %#x data %#x: RM error %#x, result %d",
+ 			 cmd, data, ctrl->err, ret);
+@@ -386,7 +388,7 @@
+ 		return 0;
+ 
+ 	*ctrl = (NV0073_CTRL_DFP_GET_INFO_PARAMS) { .displayId = display_id };
+-	if (!nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl))) {
++	if (!nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl)) && ctrl) {
+ 		common = gpu_rates & ctrl->UHBRSupportedByDfp;
+ 		if (NVVAL_GET(common, NV0073_CTRL_CMD, DP_GET_CAPS_UHBR_SUPPORTED, UHBR10_0))
+ 			rates |= DP_UHBR10;
+@@ -415,9 +417,9 @@
+ 	ctrl->sorIndex = ~0;
+ 
+ 	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
+-	if (ret) {
++	if (ret || !ctrl) {
+ 		nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
+-		return ret;
++		return ret ?: -EIO;
+ 	}
+ 
+ 	switch (NVVAL_GET(ctrl->maxLinkRate, NV0073_CTRL_CMD, DP_GET_CAPS, MAX_LINK_RATE)) {
+@@ -443,7 +445,9 @@
+ 	gpu_rates = ctrl->bFECSupported ? ctrl->UHBRSupportedByGpu : 0;
+ 
+ 	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
+-	*uhbr = gpu_rates ? r570_dp_port_uhbr(disp, display_id, gpu_rates) : 0;
++	*uhbr = 0;
++	if (gpu_rates && nvkm_boolopt(disp->engine.subdev.device->cfgopt, "NvDpUhbr", false))
++		*uhbr = r570_dp_port_uhbr(disp, display_id, gpu_rates);
+ 	return 0;
+ }
+ 

@@ -1,0 +1,67 @@
+Subject: drm/nouveau: report stalled EVO channels and real RM reply errors
+
+Log rejected window updates and the core and window DMA pointers after a
+display-core notifier timeout. A successful zero-length RM reply is
+represented by NULL, so only report transport errors as missing replies.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2171,11 +2171,27 @@
+ 
+ 	ret = core->func->ntfy_wait_done(disp->sync, NV50_DISP_CORE_NTFY,
+ 					disp->core->chan.base.device);
+-	if (ret)
++	if (ret) {
++		struct drm_plane_state *plane_state;
++		struct drm_plane *plane;
++
+ 		NV_ERROR(drm, "core notifier timeout while %s: %d, status %#x, interlock %#x/%#x/%#x/%#x\n",
+ 			 phase, ret, nouveau_bo_rd32(disp->sync, NV50_DISP_CORE_NTFY / 4),
+ 			 interlock[NV50_DISP_INTERLOCK_CORE], interlock[NV50_DISP_INTERLOCK_BASE],
+ 			 interlock[NV50_DISP_INTERLOCK_OVLY], interlock[NV50_DISP_INTERLOCK_WNDW]);
++		NV_ERROR(drm, "core DMA GET/PUT %#x/%#x\n",
++			 NVIF_RV32(&core->chan.base.user, NV507C, GET, PTR), core->chan.put);
++
++		for_each_new_plane_in_state(state, plane, plane_state, i) {
++			struct nv50_wndw *wndw = nv50_wndw(plane);
++
++			if (wndw->interlock.type == NV50_DISP_INTERLOCK_WNDW &&
++			    (interlock[NV50_DISP_INTERLOCK_WNDW] & wndw->interlock.data))
++				NV_ERROR(drm, "%s DMA GET/PUT %#x/%#x\n", plane->name,
++					 NVIF_RV32(&wndw->wndw.base.user, NV507C, GET, PTR),
++					 wndw->wndw.put);
++		}
++	}
+ 
+ 	for_each_new_mst_mgr_in_state(state, mgr, mst_state, i) {
+ 		mstm = nv50_mstm(mgr);
+@@ -2239,9 +2255,11 @@
+ 
+ 	for_each_new_plane_in_state(state, plane, new_plane_state, i) {
+ 		struct nv50_wndw *wndw = nv50_wndw(plane);
+-		if (interlock[wndw->interlock.type] & wndw->interlock.data) {
+-			if (wndw->func->update)
+-				wndw->func->update(wndw, interlock);
++		if ((interlock[wndw->interlock.type] & wndw->interlock.data) && wndw->func->update) {
++			int ret = wndw->func->update(wndw, interlock);
++
++			if (ret)
++				drm_err(state->dev, "%s: window update rejected: %d\n", plane->name, ret);
+ 		}
+ 	}
+ }
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
+@@ -46,7 +46,9 @@
+ 	if (IS_ERR_OR_NULL(rpc)) {
+ 		*params = NULL;
+ 		ret = PTR_ERR(rpc);
+-		nvkm_error(&gsp->subdev, "RM control %#x returned without a reply: %d\n", cmd, ret);
++		if (ret)
++			nvkm_error(&gsp->subdev, "RM control %#x returned without a reply: %d\n",
++				   cmd, ret);
+ 		return ret;
+ 	}
+ 

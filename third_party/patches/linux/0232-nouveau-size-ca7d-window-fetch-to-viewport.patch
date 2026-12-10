@@ -1,0 +1,103 @@
+Subject: drm/nouveau: size CA7D window fetch bounds to the viewport
+
+CA7E planes use unscaled input clipped to the head's input viewport.
+Replace the channel-init 32767-pixel fetch allowance when programming
+the viewport with a bound matching the visible input plus fetch margin.
+Keep the existing usage flags and update all windows owned by this head.
+
+The window bound matters for precomp and isohub scanout at high pixel
+clocks. NVKMS sizes it from the viewport width for the same configuration.
+
+Reference: https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/nvidia-modeset/src/nvkms-evo4.c
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/core.h b/drivers/gpu/drm/nouveau/dispnv50/core.h
+--- a/drivers/gpu/drm/nouveau/dispnv50/core.h
++++ b/drivers/gpu/drm/nouveau/dispnv50/core.h
+@@ -76,4 +76,5 @@
+ int corec57d_new(struct nouveau_drm *, s32, struct nv50_core **);
+ 
+ int coreca7d_new(struct nouveau_drm *, s32, struct nv50_core **);
++u32 coreca7d_wndw_usage(u32 fetch_width);
+ #endif
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+@@ -54,6 +54,15 @@
+ 	return PUSH_KICK(push);
+ }
+ 
++u32
++coreca7d_wndw_usage(u32 fetch_width)
++{
++	return NVVAL(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, MAX_PIXELS_FETCHED_PER_LINE, fetch_width) |
++	       NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, ILUT_ALLOWED, TRUE) |
++	       NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, INPUT_SCALER_TAPS, TAPS_2) |
++	       NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, UPSCALING_ALLOWED, FALSE);
++}
++
+ static int
+ coreca7d_init(struct nv50_core *core)
+ {
+@@ -75,10 +84,7 @@
+ 					WINDOW_SET_WINDOW_ROTATED_FORMAT_USAGE_BOUNDS(i), 0x00000000);
+ 
+ 		PUSH_MTHD(push, NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS(i),
+-			  NVVAL(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, MAX_PIXELS_FETCHED_PER_LINE, 0x7fff) |
+-			  NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, ILUT_ALLOWED, TRUE) |
+-			  NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, INPUT_SCALER_TAPS, TAPS_2) |
+-			  NVDEF(NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS, UPSCALING_ALLOWED, FALSE),
++			  coreca7d_wndw_usage(0x7fff),
+ 
+ 					WINDOW_SET_PHYSICAL(i), BIT(i));
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -5,6 +5,8 @@
+ #include "head.h"
+ #include "atom.h"
+ #include "core.h"
++
++#include <drm/drm_print.h>
+ 
+ #include <nvif/pushc97b.h>
+ 
+@@ -301,10 +303,13 @@
+ headca7d_view(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+ 	struct nvif_push *push = &head->disp->core->chan.push;
+-	const int i = head->base.index;
+-	int ret;
+-
+-	ret = PUSH_WAIT(push, asyh->set.mode ? 4 : 6);
++	const unsigned long windows = asyh->wndw.owned;
++	const int i = head->base.index;
++	unsigned int window;
++	u32 fetch_width;
++	int ret;
++
++	ret = PUSH_WAIT(push, (asyh->set.mode ? 4 : 6) + 2 * hweight_long(windows));
+ 	if (ret)
+ 		return ret;
+ 
+@@ -318,6 +323,20 @@
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_VIEWPORT_SIZE_OUT(i),
+ 		  NVVAL(NVCA7D, HEAD_SET_VIEWPORT_SIZE_OUT, WIDTH, asyh->view.oW) |
+ 		  NVVAL(NVCA7D, HEAD_SET_VIEWPORT_SIZE_OUT, HEIGHT, asyh->view.oH));
++
++	/*
++	 * Unscaled windows are clipped to the input viewport. Allow for
++	 * 14 pixels of overfetch and 8 pixels of alignment, as in NVKMS.
++	 */
++	fetch_width = min_t(u32, asyh->view.iW + 14 + 8, 0x7fff);
++	for_each_set_bit(window, &windows, BITS_PER_LONG)
++		PUSH_MTHD(push, NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS(window),
++			  coreca7d_wndw_usage(fetch_width));
++
++	if (READ_ONCE(head->uhbr_active))
++		drm_info(asyh->state.crtc->dev,
++			 "%s: UHBR window fetch bound %u pixels for %u-pixel viewport\n",
++			 asyh->state.crtc->name, fetch_width, asyh->view.iW);
+ 	return 0;
+ }
+ 

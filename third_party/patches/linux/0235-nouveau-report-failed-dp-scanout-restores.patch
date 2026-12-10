@@ -1,0 +1,91 @@
+Subject: drm/nouveau: report failed legacy DP scanout restores
+
+An UHBR primary timeout can leave the display engine stalled while
+the host requests a legacy timing. The legacy modeset reports good
+link status after link training, even if the core or primary window
+then times out and the raster still uses the old timing.
+
+Report both failures on the connector for any SST DP modeset. Preserve
+the UHBR flip-failure latch for later page flips, which may have no
+connector in their atomic state.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2214,12 +2214,17 @@
+ 				if (nv_encoder->dcb->type == DCB_OUTPUT_DP) {
+ 					struct nouveau_connector *conn = nv_encoder->conn;
+ 					struct drm_connector_state *conn_state;
++					int output_ret = update_ret ?: ret;
+ 
+ 					conn_state = drm_atomic_get_new_connector_state(state,
+ 											&conn->base);
+ 					link_ok = !conn_state ||
+ 						  READ_ONCE(conn_state->link_status) == DRM_LINK_STATUS_GOOD;
+-					if (link_ok && nouveau_dp_uhbr_finish(nv_encoder, update_ret ?: ret)) {
++					if (link_ok && !output_ret)
++						output_ret = nouveau_dp_uhbr_finish(nv_encoder, 0);
++					if (output_ret) {
++						drm_err(state->dev, "%s: DP display update failed: %d\n",
++							conn->base.name, output_ret);
+ 						nv50_sor_dp_link_status(state, conn, DRM_LINK_STATUS_BAD);
+ 						link_ok = false;
+ 					}
+@@ -2288,10 +2293,11 @@
+ }
+ 
+ static void
+-nv50_disp_uhbr_window_failed(struct drm_atomic_commit *state, struct drm_plane_state *plane_state)
++nv50_disp_window_failed(struct drm_atomic_commit *state, struct drm_plane_state *plane_state)
+ {
+ 	struct drm_crtc *crtc = plane_state->crtc;
+ 	struct drm_connector_state *conn_state;
++	struct drm_crtc_state *crtc_state;
+ 	struct drm_connector *connector;
+ 	struct nv50_head *head;
+ 	int i;
+@@ -2300,13 +2306,16 @@
+ 		return;
+ 
+ 	head = nv50_head(crtc);
+-	if (!READ_ONCE(head->uhbr_active) || READ_ONCE(head->uhbr_scanout_failed))
++	if (READ_ONCE(head->uhbr_active) && !READ_ONCE(head->uhbr_scanout_failed)) {
++		/* Nonblocking page flips might not carry any connector state. */
++		WRITE_ONCE(head->uhbr_scanout_failed, true);
++		drm_err(state->dev, "%s: UHBR primary window timed out, rejecting further page flips\n",
++			crtc->name);
++	}
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++	if (!crtc_state || !drm_atomic_crtc_needs_modeset(crtc_state))
+ 		return;
+-
+-	/* Nonblocking page flips might not carry any connector state. */
+-	WRITE_ONCE(head->uhbr_scanout_failed, true);
+-	drm_err(state->dev, "%s: UHBR primary window timed out, rejecting further page flips\n",
+-		crtc->name);
+ 
+ 	for_each_new_connector_in_state(state, connector, conn_state, i) {
+ 		struct drm_encoder *encoder = conn_state->best_encoder;
+@@ -2317,10 +2326,8 @@
+ 			continue;
+ 
+ 		outp = nouveau_encoder(encoder);
+-		if (outp->dcb && outp->dcb->type == DCB_OUTPUT_DP &&
+-		    READ_ONCE(outp->dp.lt.nr) &&
+-		    drm_dp_is_uhbr_rate(READ_ONCE(outp->dp.lt.bw))) {
+-			drm_err(state->dev, "%s: UHBR modeset failed to arm the primary window\n",
++		if (outp->dcb && outp->dcb->type == DCB_OUTPUT_DP) {
++			drm_err(state->dev, "%s: DP modeset failed to arm the primary window\n",
+ 				connector->name);
+ 			nv50_sor_dp_link_status(state, outp->conn, DRM_LINK_STATUS_BAD);
+ 		}
+@@ -2611,7 +2618,7 @@
+ 		int ret = nv50_wndw_wait_armed(wndw, asyw);
+ 		if (ret) {
+ 			nv50_disp_log_wndw_timeout(wndw, asyw, ret);
+-			nv50_disp_uhbr_window_failed(state, new_plane_state);
++			nv50_disp_window_failed(state, new_plane_state);
+ 		} else if (asyw->set.ntfy && new_plane_state->crtc &&
+ 			   new_plane_state->crtc->primary == plane) {
+ 			struct drm_crtc *primary_crtc = new_plane_state->crtc;

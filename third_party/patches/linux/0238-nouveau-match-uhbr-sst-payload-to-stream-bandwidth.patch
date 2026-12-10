@@ -1,0 +1,326 @@
+Subject: drm/nouveau: match UHBR SST payload slots to stream bandwidth
+
+Compute the smallest whole slot allocation that covers the requested
+PBN. Program the very same slot count at the source and sink, and
+derive the firmware's aligned PBN from that allocation. Use an empty
+range on deallocation. Send ACT after attachment and check the
+receiver's acknowledgement.
+
+The SST payload starts in slot zero with VCPI 1, as in the 128b/132b
+SST paths of the Intel and AMD display drivers.
+
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0012.h b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0012.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+@@ -268,12 +268,15 @@
+ 	} v0;
+ };
+ 
++#define NVIF_OUTP_UHBR_SLOTS 64
++
+ struct nvif_outp_dp_uhbr_sst_v0 {
+ 	__u8 version;
+ 	__u8 head;
+ 	__u16 pbn;
+ 	__u16 aligned_pbn;
+-	__u16 pad06;
++	__u8 slots;
++	__u8 pad07;
+ 	__u32 hblanksym;
+ };
+ 
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/outp.h b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+--- a/drivers/gpu/drm/nouveau/include/nvif/outp.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+@@ -110,7 +110,7 @@
+ 		       bool retrain);
+ int nvif_outp_dp_drive(struct nvif_outp *, u8 link_nr, u8 pe[4], u8 vs[4]);
+ int nvif_outp_dp_sst(struct nvif_outp *, int head, u32 watermark, u32 hblanksym, u32 vblanksym);
+-int nvif_outp_dp_uhbr_sst(struct nvif_outp *, int head, u16 pbn,
++int nvif_outp_dp_uhbr_sst(struct nvif_outp *, int head, u8 slots, u16 pbn,
+ 			  u16 aligned_pbn, u32 hblanksym);
+ int nvif_outp_dp_send_act(struct nvif_outp *);
+ int nvif_outp_dp_mst_id_get(struct nvif_outp *, u32 *id);
+diff --git a/drivers/gpu/drm/nouveau/nvif/outp.c b/drivers/gpu/drm/nouveau/nvif/outp.c
+--- a/drivers/gpu/drm/nouveau/nvif/outp.c
++++ b/drivers/gpu/drm/nouveau/nvif/outp.c
+@@ -94,10 +94,12 @@
+ }
+ 
+ int
+-nvif_outp_dp_uhbr_sst(struct nvif_outp *outp, int head, u16 pbn, u16 aligned_pbn, u32 hblanksym)
++nvif_outp_dp_uhbr_sst(struct nvif_outp *outp, int head, u8 slots, u16 pbn,
++		     u16 aligned_pbn, u32 hblanksym)
+ {
+ 	struct nvif_outp_dp_uhbr_sst_v0 args = {
+ 		.head = head,
++		.slots = slots,
+ 		.pbn = pbn,
+ 		.aligned_pbn = aligned_pbn,
+ 		.hblanksym = hblanksym,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+@@ -113,7 +113,7 @@
+ 		int (*aux_xfer)(struct nvkm_outp *, u8 type, u32 addr, u8 *data, u8 *size);
+ 		int (*rates)(struct nvkm_outp *);
+ 		int (*train)(struct nvkm_outp *, bool retrain);
+-		int (*uhbr_sst)(struct nvkm_outp *, int head, u16 pbn, u16 aligned_pbn,
++		int (*uhbr_sst)(struct nvkm_outp *, int head, u8 slots, u16 pbn, u16 aligned_pbn,
+ 				u32 hblanksym);
+ 		int (*send_act)(struct nvkm_outp *);
+ 		int (*drive)(struct nvkm_outp *, u8 lanes, u8 pe[4], u8 vs[4]);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+@@ -99,10 +99,12 @@
+ 	if (argc != sizeof(*args) || args->version != 0)
+ 		return -ENOSYS;
+ 	if (!outp->dp.uhbr || !outp->dp.lt.uhbr_active || !outp->func->dp.uhbr_sst ||
+-	    !nvkm_head_find(outp->disp, args->head) || args->pbn > args->aligned_pbn)
+-		return -EINVAL;
+-
+-	return outp->func->dp.uhbr_sst(outp, args->head, args->pbn,
++	    !nvkm_head_find(outp->disp, args->head) || args->pbn > args->aligned_pbn ||
++	    args->slots > NVIF_OUTP_UHBR_SLOTS || (!!args->slots != !!args->pbn) ||
++	    (!args->slots && args->aligned_pbn))
++		return -EINVAL;
++
++	return outp->func->dp.uhbr_sst(outp, args->head, args->slots, args->pbn,
+ 				      args->aligned_pbn, args->hblanksym);
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -96,7 +96,7 @@
+ 					bool *mst, bool *wm, u8 *uhbr);
+ 			int (*train_uhbr)(struct nvkm_outp *);
+ 			int (*reset_uhbr)(struct nvkm_outp *);
+-			int (*uhbr_sst)(struct nvkm_outp *, int head, u16 pbn, u16 aligned_pbn,
++			int (*uhbr_sst)(struct nvkm_outp *, int head, u8 slots, u16 pbn, u16 aligned_pbn,
+ 					u32 hblanksym);
+ 			int (*send_act)(struct nvkm_outp *);
+ 			int (*set_indexed_link_rates)(struct nvkm_outp *);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1145,11 +1145,12 @@
+ }
+ 
+ static int
+-r535_dp_uhbr_sst(struct nvkm_outp *outp, int head, u16 pbn, u16 aligned_pbn, u32 hblanksym)
++r535_dp_uhbr_sst(struct nvkm_outp *outp, int head, u8 slots, u16 pbn,
++		 u16 aligned_pbn, u32 hblanksym)
+ {
+ 	const struct nvkm_rm_api_disp *api = outp->disp->rm.objcom.client->gsp->rm->api->disp;
+ 
+-	return api->dp.uhbr_sst(outp, head, pbn, aligned_pbn, hblanksym);
++	return api->dp.uhbr_sst(outp, head, slots, pbn, aligned_pbn, hblanksym);
+ }
+ 
+ static int
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -140,7 +140,8 @@
+ }
+ 
+ static int
+-r570_dp_uhbr_sst(struct nvkm_outp *outp, int head, u16 pbn, u16 aligned_pbn, u32 hblanksym)
++r570_dp_uhbr_sst(struct nvkm_outp *outp, int head, u8 slots, u16 pbn,
++		 u16 aligned_pbn, u32 hblanksym)
+ {
+ 	struct nvkm_disp *disp = outp->disp;
+ 	struct nvkm_ior *sor = outp->ior;
+@@ -160,9 +161,9 @@
+ 		.bMST = true,
+ 		.hBlankSym = hblanksym,
+ 		.MST = {
+-			/* The slot range is empty when its count is zero. */
+-			.slotStart = 0,
+-			.slotEnd = pbn ? 63 : U32_MAX,
++			/* The stream ends before its start when deallocated. */
++			.slotStart = slots ? 0 : 1,
++			.slotEnd = slots ? slots - 1 : 0,
+ 			.PBN = pbn,
+ 			.Timeslice = aligned_pbn,
+ 		},
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -94,6 +94,7 @@
+ 			struct {
+ 				bool mst;
+ 				u8   nr;
++				u8   uhbr_slots;
+ 				u32  bw;
+ 			} lt;
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -33,6 +33,7 @@
+ #include "nouveau_crtc.h"
+ 
+ #include <nvif/if0011.h>
++#include <nvif/if0012.h>
+ 
+ MODULE_PARM_DESC(mst, "Enable DisplayPort multi-stream (default: enabled)");
+ static int nouveau_mst = 1;
+@@ -358,7 +359,6 @@
+ }
+ 
+ #define NOUVEAU_DP_UHBR_VCPI 1
+-#define NOUVEAU_DP_UHBR_SLOTS 64
+ 
+ void
+ nouveau_dp_power_down(struct nouveau_encoder *outp)
+@@ -517,12 +517,30 @@
+ 				  54000ULL * 8 * 1000000);
+ }
+ 
+-static u32
+-nouveau_dp_uhbr_slot_pbn(u32 rate, u8 lanes)
++struct nouveau_dp_uhbr_slots {
++	u32 aligned_pbn;
++	u8 count;
++};
++
++static struct nouveau_dp_uhbr_slots
++nouveau_dp_uhbr_payload_slots(u32 pbn, u32 rate, u8 lanes)
+ {
+ 	/* Match the source's framing efficiency for the hardware timeslice. */
+-	return div_u64((u64)rate * lanes * 9612 * NOUVEAU_DP_UHBR_SLOTS,
+-		       5400 * 8 * 10000);
++	const u64 slot_payload = (u64)rate * lanes * 9612;
++	const u32 scale = 5400 * 8 * 10000;
++	u64 slots;
++
++	if (!slot_payload || !pbn)
++		return (struct nouveau_dp_uhbr_slots) {};
++
++	slots = DIV64_U64_ROUND_UP((u64)pbn * scale, slot_payload);
++	if (slots > NVIF_OUTP_UHBR_SLOTS)
++		return (struct nouveau_dp_uhbr_slots) {};
++
++	return (struct nouveau_dp_uhbr_slots) {
++		.aligned_pbn = div_u64(slot_payload * slots, scale),
++		.count = slots,
++	};
+ }
+ 
+ static bool
+@@ -547,7 +565,7 @@
+ 		u32 rate = nouveau_dp_uhbr_rates[i].rate;
+ 
+ 		if ((outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) &&
+-		    pbn <= nouveau_dp_uhbr_slot_pbn(rate, outp->dp.link_nr))
++		    nouveau_dp_uhbr_payload_slots(pbn, rate, outp->dp.link_nr).count)
+ 			return true;
+ 	}
+ 	return false;
+@@ -555,30 +573,31 @@
+ 
+ static int
+ nouveau_dp_uhbr_payload(struct nouveau_encoder *outp, int head, u32 pbn,
+-			u32 aligned, u32 hblanksym)
++		       struct nouveau_dp_uhbr_slots payload, u32 hblanksym)
+ {
+ 	struct drm_connector *connector = &outp->conn->base;
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+ 	int ret;
+ 
+ 	drm_info(connector->dev,
+-		 "%s: UHBR head %d configuring source payload PBN %u aligned %u hblank %u\n",
+-		 connector->name, head, pbn, aligned, hblanksym);
+-	ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, pbn, aligned, hblanksym);
++		 "%s: UHBR head %d configuring %u/64 source slots, PBN %u aligned %u hblank %u\n",
++		 connector->name, head, payload.count, pbn, payload.aligned_pbn, hblanksym);
++	ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, payload.count, pbn,
++				   payload.aligned_pbn, hblanksym);
+ 	if (ret)
+ 		return ret;
+ 
+ 	drm_info(connector->dev, "%s: UHBR source payload configured, allocating receiver slots\n",
+ 		 connector->name);
+ 	/* The payload write clears the receiver's earlier ACT status. */
+-	ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, NOUVEAU_DP_UHBR_SLOTS);
++	ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, payload.count);
+ 	if (ret) {
+-		nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0);
++		nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0, 0);
+ 		drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0);
+ 		return ret;
+ 	}
+ 
+-	/* Attaching the SOR normally triggers ACT. Verify after the core update. */
++	outp->dp.lt.uhbr_slots = payload.count;
+ 	drm_info(connector->dev, "%s: UHBR receiver slots prepared for SOR attach\n",
+ 		 connector->name);
+ 	return 0;
+@@ -601,14 +620,15 @@
+ 		    NOUVEAU_DP_UHBR_SYMBOL_BITS - 2;
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
++	outp->dp.lt.uhbr_slots = 0;
+ 	nouveau_dp_set_power(&outp->conn->aux, DP_SET_POWER_D0);
+ 
+ 	for (int lanes = outp->dp.link_nr; lanes; lanes >>= 1) {
+ 		for (int i = 0; i < ARRAY_SIZE(nouveau_dp_uhbr_rates); i++) {
+ 			u32 rate = nouveau_dp_uhbr_rates[i].rate;
+-			u32 aligned = nouveau_dp_uhbr_slot_pbn(rate, lanes);
+-
+-			if (!(outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) || pbn > aligned)
++			struct nouveau_dp_uhbr_slots payload = nouveau_dp_uhbr_payload_slots(pbn, rate, lanes);
++
++			if (!(outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) || !payload.count)
+ 				continue;
+ 
+ 			drm_info(connector->dev,
+@@ -619,7 +639,7 @@
+ 			outp->dp.lt.bw = rate;
+ 			outp->dp.lt.mst = false;
+ 			if (nouveau_dp_train_link(outp, false))
+-				ret = nouveau_dp_uhbr_payload(outp, head, pbn, aligned, hblanksym);
++				ret = nouveau_dp_uhbr_payload(outp, head, pbn, payload, hblanksym);
+ 			else
+ 				ret = -EIO;
+ 			if (!ret)
+@@ -650,14 +670,11 @@
+ 	if (ret)
+ 		goto unlock;
+ 
+-	ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+-	if (ret) {
+-		drm_info(connector->dev, "%s: sending UHBR allocation ACT after SOR attach\n",
+-			 connector->name);
+-		ret = nvif_outp_dp_send_act(&outp->outp);
+-		if (!ret)
+-			ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+-	}
++	drm_info(connector->dev, "%s: sending UHBR allocation ACT after SOR attach\n",
++		 connector->name);
++	ret = nvif_outp_dp_send_act(&outp->outp);
++	if (!ret)
++		ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+ 	if (!ret)
+ 		drm_info(connector->dev, "%s: DP 128b/132b active, %d x %u Mb/s\n",
+ 			 connector->name, outp->dp.lt.nr, outp->dp.lt.bw / 100);
+@@ -688,7 +705,7 @@
+ 
+ 		drm_info(aux->drm_dev, "%s: UHBR head %d clearing source timeslots\n",
+ 			 name, head);
+-		ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0);
++		ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0, 0);
+ 		if (!ret) {
+ 			drm_info(aux->drm_dev, "%s: UHBR clearing receiver VCPI %u\n",
+ 				 name, NOUVEAU_DP_UHBR_VCPI);
+@@ -726,6 +743,7 @@
+ 		else
+ 			drm_info(aux->drm_dev, "%s: UHBR deallocation ACT acknowledged\n", name);
+ 		outp->dp.lt.nr = 0;
++		outp->dp.lt.uhbr_slots = 0;
+ 	}
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ 	return active;

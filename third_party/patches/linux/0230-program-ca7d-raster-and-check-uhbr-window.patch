@@ -1,0 +1,159 @@
+Subject: drm/nouveau: program CA7D tile width and frame idle for scanout
+
+Set the active tile width from the raster and update the minimum idle
+lines when programming the timing or viewport. Report an UHBR modeset
+with a primary window timeout through the connector's link status so a
+blocking KMS caller can return to its previous mode.
+
+References:
+https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/nvidia-modeset/src/nvkms-evo4.c
+https://github.com/NVIDIA/open-gpu-kernel-modules/blob/570.144/src/nvidia-modeset/src/nvkms-evo3.c
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2284,6 +2284,41 @@
+ }
+ 
+ static void
++nv50_disp_uhbr_window_failed(struct drm_atomic_commit *state, struct drm_plane_state *plane_state)
++{
++	struct drm_crtc *crtc = plane_state->crtc;
++	struct drm_connector_state *conn_state;
++	struct drm_crtc_state *crtc_state;
++	struct drm_connector *connector;
++	int i;
++
++	if (!crtc || crtc->primary != plane_state->plane)
++		return;
++
++	crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
++	if (!crtc_state || !drm_atomic_crtc_needs_modeset(crtc_state))
++		return;
++
++	for_each_new_connector_in_state(state, connector, conn_state, i) {
++		struct drm_encoder *encoder = conn_state->best_encoder;
++		struct nouveau_encoder *outp;
++
++		if (conn_state->crtc != crtc || !encoder ||
++		    encoder->encoder_type == DRM_MODE_ENCODER_DPMST)
++			continue;
++
++		outp = nouveau_encoder(encoder);
++		if (outp->dcb && outp->dcb->type == DCB_OUTPUT_DP &&
++		    READ_ONCE(outp->dp.lt.nr) &&
++		    drm_dp_is_uhbr_rate(READ_ONCE(outp->dp.lt.bw))) {
++			drm_err(state->dev, "%s: UHBR modeset failed to arm the primary window\n",
++				connector->name);
++			nv50_sor_dp_link_status(state, outp->conn, DRM_LINK_STATUS_BAD);
++		}
++	}
++}
++
++static void
+ nv50_disp_atomic_commit_wndw(struct drm_atomic_commit *state, u32 *interlock)
+ {
+ 	struct drm_plane_state *new_plane_state;
+@@ -2517,8 +2552,10 @@
+ 		struct nv50_wndw_atom *asyw = nv50_wndw_atom(new_plane_state);
+ 		struct nv50_wndw *wndw = nv50_wndw(plane);
+ 		int ret = nv50_wndw_wait_armed(wndw, asyw);
+-		if (ret)
++		if (ret) {
+ 			nv50_disp_log_wndw_timeout(wndw, asyw, ret);
++			nv50_disp_uhbr_window_failed(state, new_plane_state);
++		}
+ 	}
+ 
+ 	for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -214,6 +214,27 @@
+ 	return 0;
+ }
+ 
++static u32
++headca7d_frame_idle(const struct nv50_head_atom *asyh)
++{
++	const struct nv50_head_mode *m = &asyh->mode;
++	const u32 active = m->v.blanks - m->v.blanke;
++	const u32 viewport = min_t(u32, asyh->view.oH ?: active, active);
++	u32 leading = m->v.blanke + 1 + active / 2 - viewport / 2;
++	u32 trailing;
++
++	/* The active viewport is centred in the raster's visible area. */
++	if (leading < 2 || leading + viewport > m->v.active) {
++		leading = 2;
++		trailing = 1;
++	} else {
++		trailing = m->v.active - leading - viewport;
++	}
++
++	return NVVAL(NVCA7D, HEAD_SET_MIN_FRAME_IDLE, LEADING_RASTER_LINES, leading) |
++	       NVVAL(NVCA7D, HEAD_SET_MIN_FRAME_IDLE, TRAILING_RASTER_LINES, trailing);
++}
++
+ static int
+ headca7d_mode(struct nv50_head *head, struct nv50_head_atom *asyh)
+ {
+@@ -222,10 +243,11 @@
+ 	const u64 hz = (u64)m->clock * 1000;
+ 	const u32 low = lower_32_bits(hz) & GENMASK(30, 0);
+ 	const u32 high = hz >> 31;
+-	const int i = head->base.index;
+-	int ret;
+-
+-	ret = PUSH_WAIT(push, 17);
++	const u32 width = m->h.blanks - m->h.blanke;
++	const int i = head->base.index;
++	int ret;
++
++	ret = PUSH_WAIT(push, 21);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -247,6 +269,13 @@
+ 
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_CONTROL(i),
+ 		  NVDEF(NVCA7D, HEAD_SET_CONTROL, STRUCTURE, PROGRESSIVE));
++
++	PUSH_MTHD(push, NVCA7D, HEAD_SET_MIN_FRAME_IDLE(i), headca7d_frame_idle(asyh));
++
++	/* Each head uses its fixed tile, which spans the full visible raster. */
++	PUSH_MTHD(push, NVCA7D, TILE_SET_TILE_SIZE(i),
++		  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, START, 0) |
++		  NVVAL(NVCA7D, TILE_SET_TILE_SIZE, WIDTH, width));
+ 
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY(i),
+ 		  NVVAL(NVCA7D, HEAD_SET_PIXEL_CLOCK_FREQUENCY, HERTZ, low));
+@@ -275,9 +304,12 @@
+ 	const int i = head->base.index;
+ 	int ret;
+ 
+-	ret = PUSH_WAIT(push, 4);
+-	if (ret)
+-		return ret;
++	ret = PUSH_WAIT(push, asyh->set.mode ? 4 : 6);
++	if (ret)
++		return ret;
++
++	if (!asyh->set.mode)
++		PUSH_MTHD(push, NVCA7D, HEAD_SET_MIN_FRAME_IDLE(i), headca7d_frame_idle(asyh));
+ 
+ 	PUSH_MTHD(push, NVCA7D, HEAD_SET_VIEWPORT_SIZE_IN(i),
+ 		  NVVAL(NVCA7D, HEAD_SET_VIEWPORT_SIZE_IN, WIDTH, asyh->view.iW) |
+diff --git a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+--- a/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
++++ b/drivers/gpu/drm/nouveau/include/nvhw/class/clca7d.h
+@@ -873,6 +873,10 @@
+ #define NVCA7D_HEAD_SET_OLUT_FP_NORM_SCALE(a)                                   (0x00002284 + (a)*0x00000800)
+ #define NVCA7D_HEAD_SET_OLUT_FP_NORM_SCALE_VALUE                                31:0
+ 
++#define NVCA7D_HEAD_SET_MIN_FRAME_IDLE(a)                                       (0x00002218 + (a)*0x00000800)
++#define NVCA7D_HEAD_SET_MIN_FRAME_IDLE_LEADING_RASTER_LINES                     14:0
++#define NVCA7D_HEAD_SET_MIN_FRAME_IDLE_TRAILING_RASTER_LINES                    30:16
++
+ #define NVCA7D_TILE_SET_TILE_SIZE(a)                                            (0x00006000 + (a)*0x00000200)
+ #define NVCA7D_TILE_SET_TILE_SIZE_START                                         14:0
+ #define NVCA7D_TILE_SET_TILE_SIZE_WIDTH                                         30:16

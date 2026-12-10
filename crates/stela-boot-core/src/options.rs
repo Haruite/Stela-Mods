@@ -39,6 +39,10 @@ pub const GUEST_PES: &str = "--guest-pes";
 /// place of the monitor's preferred mode: for a capture device that cannot
 /// take the mode its EDID prefers.
 pub const DISPLAY_SIZE: &str = "--display-size";
+/// Explicitly allow Nouveau's DisplayPort UHBR path, which is on by default.
+pub const DP_UHBR: &str = "--dp-uhbr";
+/// Restrict Nouveau to legacy DisplayPort link rates for this boot.
+pub const NO_DP_UHBR: &str = "--no-dp-uhbr";
 pub const MAINTENANCE_WRITE: &str = "--maintenance-write";
 /// Boots the installed system to its single-user shell.
 pub const SINGLE_USER: &str = "--single-user";
@@ -283,6 +287,8 @@ pub struct System {
     pub guest_pes: Option<usize>,
     /// The size a GPU's display is taken in ([`DISPLAY_SIZE`]).
     pub display_size: Option<(u32, u32)>,
+    /// Whether Nouveau may use 128b/132b DisplayPort modes ([`NO_DP_UHBR`] opts out).
+    pub dp_uhbr: bool,
     /// Check owned AP startup/host resources, then stop before guest entry.
     pub native_bootstrap_check: bool,
     /// Bounded checked-memory kernel execution on the selected cores.
@@ -351,7 +357,7 @@ pub struct System {
     pub traces: Vec<u64>,
     /// Log raw guarded entries, exits, exceptions and returns (`--monitor-trace`).
     pub monitor_trace: bool,
-    /// Log every display swap's DCP calls, present and callback (`--display-trace`).
+    /// Log detailed DCP swap timing, calls, presents and callbacks (`--display-trace`).
     pub display_trace: bool,
     /// Log every device access in these physical ranges (`--watch BASE,BYTES`).
     pub watches: Vec<(u64, u64)>,
@@ -400,6 +406,7 @@ impl Default for System {
             native_cores: None,
             guest_pes: None,
             display_size: None,
+            dp_uhbr: true,
             native_bootstrap_check: false,
             native_shared_check: false,
             native_artifacts: false,
@@ -856,6 +863,7 @@ impl fmt::Display for System {
             self.display_size
                 .map(|(width, height)| alloc::format!("{width}x{height}")),
         )?;
+        line.flag(NO_DP_UHBR, !self.dp_uhbr)?;
         line.flag("--native-rounds", self.native_rounds)?;
         line.flag("--native-artifacts", self.native_artifacts)?;
         line.flag("--native-bootstrap-check", self.native_bootstrap_check)?;

@@ -1,0 +1,1177 @@
+Subject: [PATCH] drm/nouveau: train a direct UHBR link and program its SST payload
+
+Intersect the R570 GPU and output capabilities with the receiver's
+128b/132b capabilities. Prefer the original 8b/10b path for modes it
+already carries. For higher bandwidth RGB modes, use the R570 DP2.x
+training stages and a single virtual payload with all 64 slots. Report
+a failed link through the DRM connector after the modeset so the
+caller can restore the last working timing.
+
+The GSP control structures and sequence follow NVIDIA's public
+570.144 ctrl0073dp.h and dp_evoadapter2x.cpp. The new path is used for
+direct external links; repeater and MST topology handling stay in the
+existing path.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index 364227f5..5c1cd7ee 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -381,10 +381,12 @@ nv50_outp_atomic_fix_depth(struct drm_encoder *encoder, struct drm_crtc_state *c
+ 	struct nouveau_encoder *nv_encoder = nouveau_encoder(encoder);
+ 	struct drm_display_mode *mode = &asyh->state.adjusted_mode;
+ 	unsigned int max_rate, mode_rate;
++	bool legacy;
+ 
+ 	switch (nv_encoder->dcb->type) {
+ 	case DCB_OUTPUT_DP:
+ 		max_rate = nv_encoder->dp.link_nr * nv_encoder->dp.link_bw;
++		legacy = DIV_ROUND_UP(mode->clock * 18, 8) <= max_rate;
+ 
+ 		/* we don't support more than 10 anyway */
+ 		asyh->or.bpc = min_t(u8, asyh->or.bpc, 10);
+@@ -392,7 +394,8 @@ nv50_outp_atomic_fix_depth(struct drm_encoder *encoder, struct drm_crtc_state *c
+ 		/* reduce the bpc until it works out */
+ 		while (asyh->or.bpc > 6) {
+ 			mode_rate = DIV_ROUND_UP(mode->clock * asyh->or.bpc * 3, 8);
+-			if (mode_rate <= max_rate)
++			if (legacy ? mode_rate <= max_rate :
++			    nouveau_dp_uhbr_fits(nv_encoder, mode, asyh->or.bpc))
+ 				break;
+ 
+ 			asyh->or.bpc -= 2;
+@@ -1740,6 +1743,20 @@ nv50_sor_dp_watermark_sst(struct nouveau_encoder *outp,
+ 	return nvif_outp_dp_sst(&outp->outp, head->base.index, waterMark, hBlankSym, vBlankSym);
+ }
+ 
++static void
++nv50_sor_dp_link_status(struct drm_atomic_commit *state, struct nouveau_connector *connector,
++			enum drm_link_status status)
++{
++	struct drm_connector_state *conn_state;
++
++	/* Write the state owned by this commit. The blocking legacy commit
++	 * already holds the connection mutex.
++	 */
++	conn_state = drm_atomic_get_new_connector_state(state, &connector->base);
++	if (conn_state)
++		WRITE_ONCE(conn_state->link_status, status);
++}
++
+ static void
+ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *state)
+ {
+@@ -1759,6 +1776,7 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ #endif
+ 	struct nvbios *bios = &drm->vbios;
+ 	bool lvds_dual = false, lvds_8bpc = false, hda = false;
++	int ret = 0;
+ 	u8 proto = NV507D_SOR_SET_CONTROL_PROTOCOL_CUSTOM;
+ 	u8 depth = NV837D_SOR_SET_CONTROL_PIXEL_DEPTH_DEFAULT;
+ 
+@@ -1772,7 +1790,7 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 		hda = true;
+ 
+ 	if (!nvif_outp_acquired(outp))
+-		nvif_outp_acquire_sor(outp, hda);
++		ret = nvif_outp_acquire_sor(outp, hda);
+ 
+ 	switch (nv_encoder->dcb->type) {
+ 	case DCB_OUTPUT_TMDS:
+@@ -1826,8 +1844,28 @@ nv50_sor_atomic_enable(struct drm_encoder *encoder, struct drm_atomic_commit *st
+ 		nvif_outp_lvds(&nv_encoder->outp, lvds_dual, lvds_8bpc);
+ 		break;
+ 	case DCB_OUTPUT_DP:
+-		nouveau_dp_train(nv_encoder, false, mode->clock, asyh->or.bpc);
+-		nv50_sor_dp_watermark_sst(nv_encoder, head, asyh);
++		if (ret) {
++			nv50_sor_dp_link_status(state, nv_connector, DRM_LINK_STATUS_BAD);
++			return;
++		}
++
++		if (DIV_ROUND_UP(mode->clock * asyh->or.bpc * 3, 8) <=
++		    nv_encoder->dp.link_nr * nv_encoder->dp.link_bw) {
++			if (!nouveau_dp_train(nv_encoder, false, mode->clock, asyh->or.bpc)) {
++				nv50_sor_dp_link_status(state, nv_connector, DRM_LINK_STATUS_BAD);
++				return;
++			}
++			nv50_sor_dp_watermark_sst(nv_encoder, head, asyh);
++		} else {
++			ret = nouveau_dp_uhbr_enable(nv_encoder, head->base.index,
++						    mode, asyh->or.bpc);
++			if (ret) {
++				nv50_sor_dp_link_status(state, nv_connector, DRM_LINK_STATUS_BAD);
++				return;
++			}
++		}
++
++		nv50_sor_dp_link_status(state, nv_connector, DRM_LINK_STATUS_GOOD);
+ 		depth = nv50_dp_bpc_to_depth(asyh->or.bpc);
+ 
+ 		if (nv_encoder->outp.or.link & 1)
+@@ -2136,8 +2174,25 @@ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock)
+ 			struct nouveau_encoder *nv_encoder = nouveau_encoder(outp->encoder);
+ 
+ 			if (outp->enabled) {
+-				nv50_audio_enable(outp->encoder, nouveau_crtc(nv_encoder->crtc),
+-						  nv_encoder->conn, NULL, NULL);
++				bool link_ok = true;
++
++				if (nv_encoder->dcb->type == DCB_OUTPUT_DP) {
++					struct nouveau_connector *conn = nv_encoder->conn;
++					struct drm_connector_state *conn_state;
++
++					conn_state = drm_atomic_get_new_connector_state(state,
++											&conn->base);
++					link_ok = !conn_state ||
++						  READ_ONCE(conn_state->link_status) == DRM_LINK_STATUS_GOOD;
++					if (link_ok && nouveau_dp_uhbr_finish(nv_encoder)) {
++						nv50_sor_dp_link_status(state, conn, DRM_LINK_STATUS_BAD);
++						link_ok = false;
++					}
++				}
++
++				if (link_ok)
++					nv50_audio_enable(outp->encoder, nouveau_crtc(nv_encoder->crtc),
++							  nv_encoder->conn, NULL, NULL);
+ 				outp->enabled = outp->disabled = false;
+ 			} else {
+ 				if (outp->disabled) {
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/if0012.h b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+index bde9bfae..b25877c8 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/if0012.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/if0012.h
+@@ -20,6 +20,7 @@ union nvif_outp_args {
+ 	        __u8 heads;
+ 	        __u8 ddc;
+ 	        __u8 conn;
++		__u8 dp_uhbr;
+ 		union {
+ 			struct {
+ 				__u32 freq_max;
+@@ -69,6 +70,8 @@ union nvif_outp_args {
+ #define NVIF_OUTP_V0_DP_MST_ID_GET 0x76
+ #define NVIF_OUTP_V0_DP_MST_ID_PUT 0x77
+ #define NVIF_OUTP_V0_DP_MST_VCPI   0x78
++#define NVIF_OUTP_V0_DP_UHBR_SST   0x79
++#define NVIF_OUTP_V0_DP_SEND_ACT   0x7a
+ 
+ union nvif_outp_detect_args {
+ 	struct nvif_outp_detect_v0 {
+@@ -265,6 +268,15 @@ union nvif_outp_dp_sst_args {
+ 	} v0;
+ };
+ 
++struct nvif_outp_dp_uhbr_sst_v0 {
++	__u8 version;
++	__u8 head;
++	__u16 pbn;
++	__u16 aligned_pbn;
++	__u16 pad06;
++	__u32 hblanksym;
++};
++
+ union nvif_outp_dp_mst_id_put_args {
+ 	struct nvif_outp_dp_mst_id_put_v0 {
+ 		__u8  version;
+diff --git a/drivers/gpu/drm/nouveau/include/nvif/outp.h b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+index bc122a5b..ed81be4c 100644
+--- a/drivers/gpu/drm/nouveau/include/nvif/outp.h
++++ b/drivers/gpu/drm/nouveau/include/nvif/outp.h
+@@ -45,6 +45,7 @@ struct nvif_outp {
+ 				bool increased_wm;
+ 				u8   link_nr;
+ 				u32  link_bw;
++				u8   uhbr;
+ 			} dp;
+ 		};
+ 	} info;
+@@ -109,6 +110,9 @@ int nvif_outp_dp_train(struct nvif_outp *, u8 dpcd[DP_RECEIVER_CAP_SIZE],
+ 		       bool retrain);
+ int nvif_outp_dp_drive(struct nvif_outp *, u8 link_nr, u8 pe[4], u8 vs[4]);
+ int nvif_outp_dp_sst(struct nvif_outp *, int head, u32 watermark, u32 hblanksym, u32 vblanksym);
++int nvif_outp_dp_uhbr_sst(struct nvif_outp *, int head, u16 pbn,
++			  u16 aligned_pbn, u32 hblanksym);
++int nvif_outp_dp_send_act(struct nvif_outp *);
+ int nvif_outp_dp_mst_id_get(struct nvif_outp *, u32 *id);
+ int nvif_outp_dp_mst_id_put(struct nvif_outp *, u32 id);
+ int nvif_outp_dp_mst_vcpi(struct nvif_outp *, int head,
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+index 55691ec4..ac2c08f2 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -22,6 +22,8 @@
+  * Authors: Ben Skeggs
+  */
+ 
++#include <linux/math64.h>
++
+ #include <drm/display/drm_dp_helper.h>
+ 
+ #include "nouveau_drv.h"
+@@ -57,6 +59,23 @@ nouveau_dp_probe_lttpr(struct nouveau_encoder *outp)
+ 	return true;
+ }
+ 
++static u8
++nouveau_dp_probe_uhbr(struct nouveau_encoder *outp, struct drm_dp_aux *aux)
++{
++	const u8 *dpcd = outp->dp.dpcd;
++	u8 rates;
++
++	/* This path uses one payload on a direct 128b/132b link. */
++	if (!outp->outp.info.dp.uhbr || !drm_dp_128b132b_supported(dpcd) ||
++	    drm_dp_is_branch(dpcd))
++		return 0;
++
++	if (drm_dp_dpcd_read_byte(aux, DP_128B132B_SUPPORTED_LINK_RATES, &rates))
++		return 0;
++
++	return rates & outp->outp.info.dp.uhbr;
++}
++
+ static enum drm_connector_status
+ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 		      struct nouveau_encoder *outp)
+@@ -65,6 +84,8 @@ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 	struct drm_dp_aux *aux = &nv_connector->aux;
+ 	struct nv50_mstm *mstm = NULL;
+ 	enum drm_connector_status status = connector_status_disconnected;
++	bool direct = true;
++	u8 previous_uhbr = outp->dp.uhbr;
+ 	int ret;
+ 	u8 *dpcd = outp->dp.dpcd;
+ 
+@@ -72,15 +93,18 @@ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 	outp->dp.rate_nr  = 0;
+ 	outp->dp.link_nr  = 0;
+ 	outp->dp.link_bw  = 0;
++	outp->dp.uhbr     = 0;
+ 
+-	if (connector->connector_type != DRM_MODE_CONNECTOR_eDP &&
+-	    nouveau_dp_probe_lttpr(outp) &&
+-	    !drm_dp_read_dpcd_caps(aux, dpcd) &&
+-	    !drm_dp_read_lttpr_common_caps(aux, dpcd, outp->dp.lttpr.caps)) {
+-		int nr = drm_dp_lttpr_count(outp->dp.lttpr.caps);
++	if (connector->connector_type != DRM_MODE_CONNECTOR_eDP && nouveau_dp_probe_lttpr(outp)) {
++		direct = false;
++		if (!drm_dp_read_dpcd_caps(aux, dpcd) &&
++		    !drm_dp_read_lttpr_common_caps(aux, dpcd, outp->dp.lttpr.caps)) {
++			int nr = drm_dp_lttpr_count(outp->dp.lttpr.caps);
+ 
+-		if (!drm_dp_lttpr_init(aux, nr))
+-			outp->dp.lttpr.nr = nr;
++			direct = nr == 0;
++			if (!drm_dp_lttpr_init(aux, nr))
++				outp->dp.lttpr.nr = nr;
++		}
+ 	}
+ 
+ 	ret = drm_dp_read_dpcd_caps(aux, dpcd);
+@@ -191,6 +215,14 @@ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 	if (ret < 0)
+ 		goto out;
+ 
++	if (direct && connector->connector_type == DRM_MODE_CONNECTOR_DisplayPort &&
++	    (!mstm || !mstm->can_mst))
++		outp->dp.uhbr = nouveau_dp_probe_uhbr(outp, aux);
++
++	if (outp->dp.uhbr != previous_uhbr)
++		drm_info(connector->dev, "%s: DP UHBR rates source %#x, usable %#x\n",
++			 connector->name, outp->outp.info.dp.uhbr, outp->dp.uhbr);
++
+ 	status = connector_status_connected;
+ out:
+ 	if (status != connector_status_connected) {
+@@ -297,22 +329,30 @@ nouveau_dp_detect(struct nouveau_connector *nv_connector,
+ 	return ret;
+ }
+ 
++static void
++nouveau_dp_set_power(struct drm_dp_aux *aux, u8 state)
++{
++	u8 power;
++
++	if (drm_dp_dpcd_readb(aux, DP_SET_POWER, &power) == 1 &&
++	    (power & DP_SET_POWER_MASK) != state)
++		drm_dp_dpcd_writeb(aux, DP_SET_POWER, (power & ~DP_SET_POWER_MASK) | state);
++}
++
++#define NOUVEAU_DP_UHBR_VCPI 1
++#define NOUVEAU_DP_UHBR_SLOTS 64
++
+ void
+ nouveau_dp_power_down(struct nouveau_encoder *outp)
+ {
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+-	int ret;
+-	u8 pwr;
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+-
+-	ret = drm_dp_dpcd_readb(aux, DP_SET_POWER, &pwr);
+-	if (ret == 1) {
+-		pwr &= ~DP_SET_POWER_MASK;
+-		pwr |=  DP_SET_POWER_D3;
+-		drm_dp_dpcd_writeb(aux, DP_SET_POWER, pwr);
++	if (outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw)) {
++		if (!drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0))
++			nvif_outp_dp_send_act(&outp->outp);
+ 	}
+-
++	nouveau_dp_set_power(aux, DP_SET_POWER_D3);
+ 	outp->dp.lt.nr = 0;
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ }
+@@ -324,7 +364,8 @@ nouveau_dp_train_link(struct nouveau_encoder *outp, bool retrain)
+ 	bool post_lt = false;
+ 	int ret, retries = 0;
+ 
+-	if ( (outp->dp.dpcd[DP_MAX_LANE_COUNT] & 0x20) &&
++	if (!drm_dp_is_uhbr_rate(outp->dp.lt.bw) &&
++	    (outp->dp.dpcd[DP_MAX_LANE_COUNT] & 0x20) &&
+ 	    !(outp->dp.dpcd[DP_MAX_DOWNSPREAD] & DP_TPS4_SUPPORTED))
+ 	    post_lt = true;
+ 
+@@ -407,7 +448,6 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
+ 	struct nouveau_drm *drm = nouveau_drm(outp->base.base.dev);
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+ 	u32 min_rate;
+-	u8 pwr;
+ 	bool ret = true;
+ 
+ 	if (mst)
+@@ -419,14 +459,7 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
+ 		 outp->base.base.name, mst, min_rate);
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+-
+-	if (drm_dp_dpcd_readb(aux, DP_SET_POWER, &pwr) == 1) {
+-		if ((pwr & DP_SET_POWER_MASK) != DP_SET_POWER_D0) {
+-			pwr &= ~DP_SET_POWER_MASK;
+-			pwr |=  DP_SET_POWER_D0;
+-			drm_dp_dpcd_writeb(aux, DP_SET_POWER, pwr);
+-		}
+-	}
++	nouveau_dp_set_power(aux, DP_SET_POWER_D0);
+ 
+ 	for (int nr = outp->dp.link_nr; nr; nr >>= 1) {
+ 		for (int rate = 0; rate < outp->dp.rate_nr; rate++) {
+@@ -440,12 +473,162 @@ nouveau_dp_train(struct nouveau_encoder *outp, bool mst, u32 khz, u8 bpc)
+ 		}
+ 	}
+ 
++	outp->dp.lt.nr = 0;
+ 	ret = false;
+ done:
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ 	return ret;
+ }
+ 
++static const struct {
++	u8 mask;
++	u32 rate;
++} nouveau_dp_uhbr_rates[] = {
++	{ DP_UHBR20,   2000000 },
++	{ DP_UHBR13_5, 1350000 },
++	{ DP_UHBR10,   1000000 },
++};
++
++/* The DP2.x stream uses four logical lanes of 32 bits per symbol. */
++#define NOUVEAU_DP_UHBR_SYMBOL_BITS (4 * 32)
++
++static u32
++nouveau_dp_uhbr_pbn(const struct drm_display_mode *mode, u8 bpc)
++{
++	u32 overhead = drm_dp_bw_overhead(4, mode->hdisplay, 0, bpc * 3 * 16,
++					 DRM_DP_BW_OVERHEAD_UHBR |
++					 DRM_DP_BW_OVERHEAD_SSC_REF_CLK);
++
++	return DIV64_U64_ROUND_UP((u64)mode->clock * bpc * 3 * overhead * 64,
++				  54000ULL * 8 * 1000000);
++}
++
++static u32
++nouveau_dp_uhbr_slot_pbn(u32 rate, u8 lanes)
++{
++	/* Match the source's framing efficiency for the hardware timeslice. */
++	return div_u64((u64)rate * lanes * 9612 * NOUVEAU_DP_UHBR_SLOTS,
++		       5400 * 8 * 10000);
++}
++
++static bool
++nouveau_dp_uhbr_mode(struct nouveau_encoder *outp, const struct drm_display_mode *mode, u8 bpc)
++{
++	return outp->dp.uhbr && bpc && mode->hdisplay && mode->clock > 0 &&
++	       !(mode->flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_DBLSCAN |
++				DRM_MODE_FLAG_3D_MASK)) &&
++	       (mode->htotal - mode->hdisplay) * bpc * 3 >= 3 * NOUVEAU_DP_UHBR_SYMBOL_BITS;
++}
++
++bool
++nouveau_dp_uhbr_fits(struct nouveau_encoder *outp, const struct drm_display_mode *mode, u8 bpc)
++{
++	u32 pbn;
++
++	if (!nouveau_dp_uhbr_mode(outp, mode, bpc))
++		return false;
++	pbn = nouveau_dp_uhbr_pbn(mode, bpc);
++
++	for (int i = 0; i < ARRAY_SIZE(nouveau_dp_uhbr_rates); i++) {
++		u32 rate = nouveau_dp_uhbr_rates[i].rate;
++
++		if ((outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) &&
++		    pbn <= nouveau_dp_uhbr_slot_pbn(rate, outp->dp.link_nr))
++			return true;
++	}
++	return false;
++}
++
++static int
++nouveau_dp_uhbr_payload(struct nouveau_encoder *outp, int head, u32 pbn,
++			u32 aligned, u32 hblanksym)
++{
++	struct drm_dp_aux *aux = &outp->conn->aux;
++	int ret;
++
++	ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, pbn, aligned, hblanksym);
++	if (ret)
++		return ret;
++
++	ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, NOUVEAU_DP_UHBR_SLOTS);
++	if (!ret)
++		ret = nvif_outp_dp_send_act(&outp->outp);
++	if (ret) {
++		nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0);
++		drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0);
++		nvif_outp_dp_send_act(&outp->outp);
++	}
++	return ret;
++}
++
++int
++nouveau_dp_uhbr_enable(struct nouveau_encoder *outp, int head,
++		       const struct drm_display_mode *mode, u8 bpc)
++{
++	struct drm_connector *connector = &outp->conn->base;
++	u32 pbn, hblanksym;
++	int ret = -ENOSPC;
++
++	if (!nouveau_dp_uhbr_mode(outp, mode, bpc))
++		return -EINVAL;
++
++	pbn = nouveau_dp_uhbr_pbn(mode, bpc);
++	/* Leave out the two blanking delimiters. */
++	hblanksym = (mode->htotal - mode->hdisplay) * bpc * 3 /
++		    NOUVEAU_DP_UHBR_SYMBOL_BITS - 2;
++
++	mutex_lock(&outp->dp.hpd_irq_lock);
++	nouveau_dp_set_power(&outp->conn->aux, DP_SET_POWER_D0);
++
++	for (int lanes = outp->dp.link_nr; lanes; lanes >>= 1) {
++		for (int i = 0; i < ARRAY_SIZE(nouveau_dp_uhbr_rates); i++) {
++			u32 rate = nouveau_dp_uhbr_rates[i].rate;
++			u32 aligned = nouveau_dp_uhbr_slot_pbn(rate, lanes);
++
++			if (!(outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) || pbn > aligned)
++				continue;
++
++			outp->dp.lt.nr = lanes;
++			outp->dp.lt.bw = rate;
++			outp->dp.lt.mst = false;
++			if (nouveau_dp_train_link(outp, false))
++				ret = nouveau_dp_uhbr_payload(outp, head, pbn, aligned, hblanksym);
++			else
++				ret = -EIO;
++			if (!ret)
++				goto done;
++
++			drm_info(connector->dev, "%s: DP UHBR %d x %u Mb/s refused: %d\n",
++				 connector->name, lanes, rate / 100, ret);
++		}
++	}
++	outp->dp.lt.nr = 0;
++done:
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++	return ret;
++}
++
++int
++nouveau_dp_uhbr_finish(struct nouveau_encoder *outp)
++{
++	struct drm_connector *connector = &outp->conn->base;
++	struct drm_dp_aux *aux = &outp->conn->aux;
++	int ret = 0;
++
++	mutex_lock(&outp->dp.hpd_irq_lock);
++	if (outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw)) {
++		/* If the first ACT preceded SOR attach, send it again now. */
++		ret = drm_dp_dpcd_poll_act_handled(aux, 80);
++		if (ret && !nvif_outp_dp_send_act(&outp->outp))
++			ret = drm_dp_dpcd_poll_act_handled(aux, 80);
++		if (!ret)
++			drm_info(connector->dev, "%s: DP 128b/132b active, %d x %u Mb/s\n",
++				 connector->name, outp->dp.lt.nr, outp->dp.lt.bw / 100);
++	}
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++	return ret;
++}
++
+ static bool
+ nouveau_dp_link_check_locked(struct nouveau_encoder *outp)
+ {
+@@ -457,6 +640,12 @@ nouveau_dp_link_check_locked(struct nouveau_encoder *outp)
+ 	if (drm_dp_dpcd_read_phy_link_status(&outp->conn->aux, DP_PHY_DPRX, link_status) < 0)
+ 		return false;
+ 
++	if (drm_dp_is_uhbr_rate(outp->dp.lt.bw))
++		return drm_dp_128b132b_lane_channel_eq_done(link_status, outp->dp.lt.nr) &&
++		       drm_dp_128b132b_eq_interlane_align_done(link_status) &&
++		       drm_dp_128b132b_cds_interlane_align_done(link_status) &&
++		       !drm_dp_128b132b_link_training_failed(link_status);
++
+ 	if (drm_dp_channel_eq_ok(link_status, outp->dp.lt.nr))
+ 		return true;
+ 
+@@ -544,7 +733,7 @@ nv50_dp_mode_valid(struct nouveau_encoder *outp,
+ 
+ 	max_rate = outp->dp.link_nr * outp->dp.link_bw;
+ 	mode_rate = DIV_ROUND_UP(clock * bpp, 8);
+-	if (mode_rate > max_rate)
++	if (mode_rate > max_rate && !nouveau_dp_uhbr_fits(outp, mode, bpp / 3))
+ 		return MODE_CLOCK_HIGH;
+ 
+ 	ds_max_dotclock = drm_dp_downstream_max_dotclock(outp->dp.dpcd, outp->dp.downstream_ports);
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index 4422c618..4911e376 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -89,6 +89,7 @@ struct nouveau_encoder {
+ 
+ 			int link_nr;
+ 			int link_bw;
++			u8 uhbr;
+ 
+ 			struct {
+ 				bool mst;
+@@ -157,6 +158,10 @@ enum nouveau_dp_status {
+ 
+ int nouveau_dp_detect(struct nouveau_connector *, struct nouveau_encoder *);
+ bool nouveau_dp_train(struct nouveau_encoder *, bool mst, u32 khz, u8 bpc);
++bool nouveau_dp_uhbr_fits(struct nouveau_encoder *, const struct drm_display_mode *, u8 bpc);
++int nouveau_dp_uhbr_enable(struct nouveau_encoder *, int head,
++			  const struct drm_display_mode *, u8 bpc);
++int nouveau_dp_uhbr_finish(struct nouveau_encoder *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);
+ bool nouveau_dp_link_check(struct nouveau_connector *);
+ void nouveau_dp_irq(struct work_struct *);
+diff --git a/drivers/gpu/drm/nouveau/nvif/outp.c b/drivers/gpu/drm/nouveau/nvif/outp.c
+index 8cf4775a..04539ea0 100644
+--- a/drivers/gpu/drm/nouveau/nvif/outp.c
++++ b/drivers/gpu/drm/nouveau/nvif/outp.c
+@@ -93,6 +93,27 @@ nvif_outp_dp_sst(struct nvif_outp *outp, int head, u32 watermark, u32 hblanksym,
+ 	return ret;
+ }
+ 
++int
++nvif_outp_dp_uhbr_sst(struct nvif_outp *outp, int head, u16 pbn, u16 aligned_pbn, u32 hblanksym)
++{
++	struct nvif_outp_dp_uhbr_sst_v0 args = {
++		.head = head,
++		.pbn = pbn,
++		.aligned_pbn = aligned_pbn,
++		.hblanksym = hblanksym,
++	};
++
++	return nvif_object_mthd(&outp->object, NVIF_OUTP_V0_DP_UHBR_SST, &args, sizeof(args));
++}
++
++int
++nvif_outp_dp_send_act(struct nvif_outp *outp)
++{
++	u8 version = 0;
++
++	return nvif_object_mthd(&outp->object, NVIF_OUTP_V0_DP_SEND_ACT, &version, sizeof(version));
++}
++
+ int
+ nvif_outp_dp_drive(struct nvif_outp *outp, u8 link_nr, u8 pe[4], u8 vs[4])
+ {
+@@ -540,6 +561,7 @@ nvif_outp_ctor(struct nvif_disp *disp, const char *name, int id, struct nvif_out
+ 		outp->info.dp.increased_wm = args.dp.increased_wm;
+ 		outp->info.dp.link_nr = args.dp.link_nr;
+ 		outp->info.dp.link_bw = args.dp.link_bw;
++		outp->info.dp.uhbr = args.dp_uhbr;
+ 		break;
+ 	default:
+ 		WARN_ON(1);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+index ebd2f499..03b578e5 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/outp.h
+@@ -37,6 +37,7 @@ struct nvkm_outp {
+ 			u8 version;
+ 			bool mst;
+ 			bool increased_wm;
++			u8 uhbr;
+ 
+ 			struct nvkm_i2c_aux *aux;
+ 
+@@ -57,6 +58,8 @@ struct nvkm_outp {
+ 			struct {
+ 				u8 nr;
+ 				u8 bw;
++				u32 uhbr_rate;
++				bool uhbr_active;
+ 				bool mst;
+ 				bool post_adj;
+ 			} lt;
+@@ -110,6 +113,9 @@ struct nvkm_outp_func {
+ 		int (*aux_xfer)(struct nvkm_outp *, u8 type, u32 addr, u8 *data, u8 *size);
+ 		int (*rates)(struct nvkm_outp *);
+ 		int (*train)(struct nvkm_outp *, bool retrain);
++		int (*uhbr_sst)(struct nvkm_outp *, int head, u16 pbn, u16 aligned_pbn,
++				u32 hblanksym);
++		int (*send_act)(struct nvkm_outp *);
+ 		int (*drive)(struct nvkm_outp *, u8 lanes, u8 pe[4], u8 vs[4]);
+ 		int (*mst_id_get)(struct nvkm_outp *, u32 *id);
+ 		int (*mst_id_put)(struct nvkm_outp *, u32 id);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+index 9887b389..cce80e82 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/engine/disp/uoutp.c
+@@ -91,6 +91,34 @@ nvkm_uoutp_mthd_dp_sst(struct nvkm_outp *outp, void *argv, u32 argc)
+ 				  args->v0.watermark, args->v0.hblanksym, args->v0.vblanksym);
+ }
+ 
++static int
++nvkm_uoutp_mthd_dp_uhbr_sst(struct nvkm_outp *outp, void *argv, u32 argc)
++{
++	struct nvif_outp_dp_uhbr_sst_v0 *args = argv;
++
++	if (argc != sizeof(*args) || args->version != 0)
++		return -ENOSYS;
++	if (!outp->dp.uhbr || !outp->dp.lt.uhbr_active || !outp->func->dp.uhbr_sst ||
++	    !nvkm_head_find(outp->disp, args->head) || args->pbn > args->aligned_pbn)
++		return -EINVAL;
++
++	return outp->func->dp.uhbr_sst(outp, args->head, args->pbn,
++				      args->aligned_pbn, args->hblanksym);
++}
++
++static int
++nvkm_uoutp_mthd_dp_send_act(struct nvkm_outp *outp, void *argv, u32 argc)
++{
++	u8 *version = argv;
++
++	if (argc != sizeof(*version) || *version != 0)
++		return -ENOSYS;
++	if (!outp->dp.uhbr || !outp->dp.lt.uhbr_active || !outp->func->dp.send_act)
++		return -EINVAL;
++
++	return outp->func->dp.send_act(outp);
++}
++
+ static int
+ nvkm_uoutp_mthd_dp_drive(struct nvkm_outp *outp, void *argv, u32 argc)
+ {
+@@ -118,7 +146,12 @@ nvkm_uoutp_mthd_dp_train(struct nvkm_outp *outp, void *argv, u32 argc)
+ 		memcpy(outp->dp.dpcd, args->v0.dpcd, sizeof(outp->dp.dpcd));
+ 		outp->dp.lttprs = args->v0.lttprs;
+ 		outp->dp.lt.nr = args->v0.link_nr;
+-		outp->dp.lt.bw = args->v0.link_bw / 27000;
++		if (args->v0.link_bw >= 1000000)
++			outp->dp.lt.uhbr_rate = args->v0.link_bw;
++		else {
++			outp->dp.lt.uhbr_rate = 0;
++			outp->dp.lt.bw = args->v0.link_bw / 27000;
++		}
+ 		outp->dp.lt.mst = args->v0.mst;
+ 		outp->dp.lt.post_adj = args->v0.post_lt_adj;
+ 	}
+@@ -510,6 +543,8 @@ nvkm_uoutp_mthd_acquired(struct nvkm_outp *outp, u32 mthd, void *argv, u32 argc)
+ 	case NVIF_OUTP_V0_DP_MST_ID_GET: return nvkm_uoutp_mthd_dp_mst_id_get(outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_MST_ID_PUT: return nvkm_uoutp_mthd_dp_mst_id_put(outp, argv, argc);
+ 	case NVIF_OUTP_V0_DP_MST_VCPI  : return nvkm_uoutp_mthd_dp_mst_vcpi  (outp, argv, argc);
++	case NVIF_OUTP_V0_DP_UHBR_SST  : return nvkm_uoutp_mthd_dp_uhbr_sst  (outp, argv, argc);
++	case NVIF_OUTP_V0_DP_SEND_ACT  : return nvkm_uoutp_mthd_dp_send_act  (outp, argv, argc);
+ 	default:
+ 		break;
+ 	}
+@@ -639,6 +674,7 @@ nvkm_uoutp_new(const struct nvkm_oclass *oclass, void *argv, u32 argc, struct nv
+ 			args->v0.dp.increased_wm = outp->dp.increased_wm;
+ 			args->v0.dp.link_nr = outp->info.dpconf.link_nr;
+ 			args->v0.dp.link_bw = outp->info.dpconf.link_bw * 27000;
++			args->v0.dp_uhbr = outp->dp.uhbr;
+ 			break;
+ 		default:
+ 			WARN_ON(1);
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+index 98c18ffb..283153c6 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/disp.c
+@@ -1025,6 +1025,21 @@ r535_dp_train_target(struct nvkm_outp *outp, u8 target, bool mst, u8 link_nr, u8
+ static int
+ r535_dp_train(struct nvkm_outp *outp, bool retrain)
+ {
++	const struct nvkm_rm_api_disp *api = outp->disp->rm.objcom.client->gsp->rm->api->disp;
++	int ret;
++
++	if (outp->dp.lt.uhbr_rate) {
++		if (!outp->dp.uhbr || outp->dp.lt.mst || outp->dp.lttprs)
++			return -EINVAL;
++		return api->dp.train_uhbr(outp);
++	}
++
++	if (outp->dp.lt.uhbr_active) {
++		ret = api->dp.reset_uhbr(outp);
++		if (ret)
++			return ret;
++	}
++
+ 	for (int target = outp->dp.lttprs; target >= 0; target--) {
+ 		int ret = r535_dp_train_target(outp, target, outp->dp.lt.mst,
+ 							     outp->dp.lt.nr,
+@@ -1123,9 +1138,31 @@ r535_dp_aux_pwr(struct nvkm_outp *outp, bool pu)
+ 	return 0;
+ }
+ 
++static int
++r535_dp_uhbr_sst(struct nvkm_outp *outp, int head, u16 pbn, u16 aligned_pbn, u32 hblanksym)
++{
++	const struct nvkm_rm_api_disp *api = outp->disp->rm.objcom.client->gsp->rm->api->disp;
++
++	return api->dp.uhbr_sst(outp, head, pbn, aligned_pbn, hblanksym);
++}
++
++static int
++r535_dp_send_act(struct nvkm_outp *outp)
++{
++	const struct nvkm_rm_api_disp *api = outp->disp->rm.objcom.client->gsp->rm->api->disp;
++
++	return api->dp.send_act(outp);
++}
++
+ static void
+ r535_dp_release(struct nvkm_outp *outp)
+ {
++	const struct nvkm_rm_api_disp *api = outp->disp->rm.objcom.client->gsp->rm->api->disp;
++
++	if (outp->dp.lt.uhbr_active)
++		api->dp.reset_uhbr(outp);
++	outp->dp.lt.uhbr_rate = 0;
++
+ 	if (!outp->dp.lt.bw) {
+ 		if (!WARN_ON(!outp->dp.rates))
+ 			outp->dp.lt.bw = outp->dp.rate[0].rate / 27000;
+@@ -1163,6 +1200,8 @@ r535_dp = {
+ 	.dp.mst_id_put = r535_dp_mst_id_put,
+ 	.dp.rates = r535_dp_rates,
+ 	.dp.train = r535_dp_train,
++	.dp.uhbr_sst = r535_dp_uhbr_sst,
++	.dp.send_act = r535_dp_send_act,
+ 	.dp.drive = r535_dp_drive,
+ 	/*
+ 	 * An eDP panel's backlight goes through GSP-RM's
+@@ -1175,7 +1214,8 @@ r535_dp = {
+ };
+ 
+ static int
+-r535_dp_get_caps(struct nvkm_disp *disp, int *plink_bw, bool *pmst, bool *pwm)
++r535_dp_get_caps(struct nvkm_disp *disp, u32 display_id, int *plink_bw, bool *pmst, bool *pwm,
++		 u8 *uhbr)
+ {
+ 	NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS *ctrl;
+ 	int ret;
+@@ -1347,8 +1387,9 @@ r535_outp_new(struct nvkm_disp *disp, u32 id)
+ 			return ret;
+ 	} else {
+ 		bool mst, wm;
++		u8 uhbr = 0;
+ 
+-		ret = rmapi->disp->dp.get_caps(disp, &dcbE.dpconf.link_bw, &mst, &wm);
++		ret = rmapi->disp->dp.get_caps(disp, BIT(id), &dcbE.dpconf.link_bw, &mst, &wm, &uhbr);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -1363,6 +1404,7 @@ r535_outp_new(struct nvkm_disp *disp, u32 id)
+ 
+ 		outp->dp.mst = mst;
+ 		outp->dp.increased_wm = wm;
++		outp->dp.uhbr = uhbr;
+ 	}
+ 
+ 
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+index 8a23837f..8817b9fe 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -2,6 +2,9 @@
+  *
+  * Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+  */
++#include <linux/delay.h>
++#include <linux/ktime.h>
++
+ #include <rm/rm.h>
+ 
+ #include <engine/disp.h>
+@@ -136,6 +139,219 @@ r570_dp_sst(struct nvkm_ior *sor, int head, bool ef,
+ 	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
+ }
+ 
++static int
++r570_dp_uhbr_sst(struct nvkm_outp *outp, int head, u16 pbn, u16 aligned_pbn, u32 hblanksym)
++{
++	struct nvkm_disp *disp = outp->disp;
++	struct nvkm_ior *sor = outp->ior;
++	NV0073_CTRL_CMD_DP_CONFIG_STREAM_PARAMS *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
++				    NV0073_CTRL_CMD_DP_CONFIG_STREAM, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	/* 128b/132b uses the multi-stream transport even for a single sink. */
++	*ctrl = (NV0073_CTRL_CMD_DP_CONFIG_STREAM_PARAMS) {
++		.head = head,
++		.sorIndex = sor->id,
++		.dpLink = sor->asy.link == 2,
++		.bEnableOverride = true,
++		.bMST = true,
++		.hBlankSym = hblanksym,
++		.MST = {
++			.slotStart = pbn ? 0 : 1,
++			.slotEnd = pbn ? 63 : 0,
++			.PBN = pbn,
++			.Timeslice = aligned_pbn,
++		},
++	};
++	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
++}
++
++static int
++r570_dp_send_act(struct nvkm_outp *outp)
++{
++	struct nvkm_disp *disp = outp->disp;
++	NV0073_CTRL_CMD_DP_SEND_ACT_PARAMS *ctrl;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, NV0073_CTRL_CMD_DP_SEND_ACT,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	*ctrl = (NV0073_CTRL_CMD_DP_SEND_ACT_PARAMS) { .displayId = BIT(outp->index) };
++	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
++}
++
++#define R570_DP2X_SET(stage) \
++	(NVDEF(NV0073_CTRL, DP2X_CMD, LINK_TRAINING_SETTING, TRUE) | \
++	 NVDEF(NV0073_CTRL, DP2X_CMD, LINK_TRAINING_SET, stage))
++
++#define R570_DP2X_POLL(stage) \
++	(NVDEF(NV0073_CTRL, DP2X_CMD, LINK_TRAINING_POLLING, TRUE) | \
++	 NVDEF(NV0073_CTRL, DP2X_CMD, LINK_TRAINING_POLL, stage))
++
++static int
++r570_dp_uhbr_ctrl(struct nvkm_outp *outp, u32 cmd, u32 data, u32 *poll)
++{
++	struct nvkm_disp *disp = outp->disp;
++	NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL_PARAMS *ctrl;
++	int ret;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL,
++				    sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return PTR_ERR(ctrl);
++
++	*ctrl = (NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL_PARAMS) {
++		.displayId = BIT(outp->index),
++		.cmd = cmd,
++		.data = data,
++	};
++
++	ret = nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl));
++	if (ctrl->err || ret) {
++		OUTP_DBG(outp, "UHBR command %#x data %#x: RM error %#x, result %d",
++			 cmd, data, ctrl->err, ret);
++		ret = ret ?: -EIO;
++	}
++	if (poll)
++		*poll = ctrl->pollingInfo;
++	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
++	return ret;
++}
++
++static int
++r570_dp_uhbr_poll(struct nvkm_outp *outp, u32 cmd, u32 data, u32 info, ktime_t deadline)
++{
++	const bool equalize = cmd == R570_DP2X_POLL(CHNL_EQ_DONE);
++	unsigned int polls = 0;
++
++	for (;;) {
++		unsigned int delay = 3;
++		int ret;
++
++		if (equalize) {
++			const u32 interval = NVVAL_GET(info, NV0073_CTRL, DP2X_POLLING_INFO,
++						       TRAINING_AUX_RD_INTERVAL);
++			const u32 unit = NVVAL_GET(info, NV0073_CTRL, DP2X_POLLING_INFO,
++						   TRAINING_AUX_RD_INTERVAL_UNIT);
++
++			delay = (interval + 1) *
++				(unit == NV0073_CTRL_DP2X_POLLING_INFO_TRAINING_AUX_RD_INTERVAL_UNIT_1MS ?
++				 1 : 2);
++			if (polls++ == 20)
++				return -ETIMEDOUT;
++		}
++
++		if (ktime_after(ktime_add_ms(ktime_get(), delay), deadline))
++			return -ETIMEDOUT;
++
++		usleep_range(delay * 1000, delay * 1000 + 500);
++		ret = r570_dp_uhbr_ctrl(outp, cmd, data, &info);
++		if (ret)
++			return ret;
++		if (NVVAL_GET(info, NV0073_CTRL, DP2X_POLLING_INFO, RESULT) ==
++		    NV0073_CTRL_DP2X_POLLING_INFO_RESULT_DONE)
++			return 0;
++	}
++}
++
++static int
++r570_dp_reset_uhbr(struct nvkm_outp *outp)
++{
++	int ret = r570_dp_uhbr_ctrl(outp, R570_DP2X_SET(RESET_LINK),
++				    NVDEF(NV0073_CTRL, DP2X_DATA, RESET_REASON, CHANNEL_CODING),
++				    NULL);
++
++	if (!ret)
++		outp->dp.lt.uhbr_active = false;
++	return ret;
++}
++
++static int
++r570_dp_train_uhbr(struct nvkm_outp *outp)
++{
++	const u32 set_flags = NVDEF(NV0073_CTRL, DP2X_CMD, FORCED_DOWNSPREAD, YES) |
++			      NVDEF(NV0073_CTRL, DP2X_CMD, SET_DOWNSPREAD, DISABLE);
++	const u8 lanes = outp->dp.lt.nr;
++	u32 data, lane_data, info, bw, cap;
++	ktime_t deadline;
++	int ret;
++
++	switch (outp->dp.lt.uhbr_rate) {
++	case 1000000:
++		bw = NV0073_CTRL_DP2X_DATA_LINK_BW_UHBR10_0;
++		cap = DP_UHBR10;
++		break;
++	case 1350000:
++		bw = NV0073_CTRL_DP2X_DATA_LINK_BW_UHBR13_5;
++		cap = DP_UHBR13_5;
++		break;
++	case 2000000:
++		bw = NV0073_CTRL_DP2X_DATA_LINK_BW_UHBR20_0;
++		cap = DP_UHBR20;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (!(outp->dp.uhbr & cap) || (lanes != 1 && lanes != 2 && lanes != 4))
++		return -EINVAL;
++
++	lane_data = NVVAL(NV0073_CTRL, DP2X_DATA, LANE_COUNT, lanes);
++	data = lane_data | NVVAL(NV0073_CTRL, DP2X_DATA, LINK_BW, bw);
++
++	/* The firmware drives the retimer-free 128b/132b training procedure. */
++	ret = r570_dp_uhbr_ctrl(outp, R570_DP2X_SET(RESET_LINK),
++				NVDEF(NV0073_CTRL, DP2X_DATA, RESET_REASON, START_LT), NULL);
++	if (ret)
++		return ret;
++
++	/* Retain the need to restore 8b/10b even if training fails later. */
++	outp->dp.lt.uhbr_active = true;
++	deadline = ktime_add_ms(ktime_get(), 500);
++	ret = r570_dp_uhbr_poll(outp, R570_DP2X_POLL(RESET_LINK), 0, 0, deadline);
++	if (ret)
++		goto reset;
++
++	ret = r570_dp_uhbr_ctrl(outp, R570_DP2X_SET(PRE_LT) | set_flags, data, NULL);
++	if (ret)
++		goto reset;
++
++	ret = r570_dp_uhbr_ctrl(outp, R570_DP2X_SET(CHNL_EQ) | set_flags, data, &info);
++	if (ret)
++		goto reset;
++
++	deadline = ktime_add_ms(ktime_get(), 500);
++	ret = r570_dp_uhbr_poll(outp, R570_DP2X_POLL(CHNL_EQ_DONE), lane_data, info, deadline);
++	if (ret)
++		goto reset;
++	ret = r570_dp_uhbr_poll(outp, R570_DP2X_POLL(CHNL_EQ_INTERLANE_ALIGN),
++				lane_data, 0, deadline);
++	if (ret)
++		goto reset;
++
++	ret = r570_dp_uhbr_ctrl(outp, R570_DP2X_SET(CDS) | set_flags, data, NULL);
++	if (ret)
++		goto reset;
++
++	/* With no LTTPR the coding/symbol lock phase has a 20 ms window. */
++	deadline = ktime_add_ms(ktime_get(), 20);
++	ret = r570_dp_uhbr_poll(outp, R570_DP2X_POLL(CDS), lane_data, 0, deadline);
++	if (ret)
++		goto reset;
++
++	ret = r570_dp_uhbr_ctrl(outp, R570_DP2X_SET(POST_LT) | set_flags, data, NULL);
++	if (!ret)
++		return 0;
++
++reset:
++	r570_dp_reset_uhbr(outp);
++	return ret;
++}
++
+ static int
+ r570_dp_set_indexed_link_rates(struct nvkm_outp *outp)
+ {
+@@ -157,10 +373,37 @@ r570_dp_set_indexed_link_rates(struct nvkm_outp *outp)
+ 	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
+ }
+ 
++static u8
++r570_dp_port_uhbr(struct nvkm_disp *disp, u32 display_id, u32 gpu_rates)
++{
++	NV0073_CTRL_DFP_GET_INFO_PARAMS *ctrl;
++	u8 rates = 0;
++	u32 common;
++
++	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom, NV0073_CTRL_CMD_DFP_GET_INFO, sizeof(*ctrl));
++	if (IS_ERR(ctrl))
++		return 0;
++
++	*ctrl = (NV0073_CTRL_DFP_GET_INFO_PARAMS) { .displayId = display_id };
++	if (!nvkm_gsp_rm_ctrl_push(&disp->rm.objcom, &ctrl, sizeof(*ctrl))) {
++		common = gpu_rates & ctrl->UHBRSupportedByDfp;
++		if (NVVAL_GET(common, NV0073_CTRL_CMD, DP_GET_CAPS_UHBR_SUPPORTED, UHBR10_0))
++			rates |= DP_UHBR10;
++		if (NVVAL_GET(common, NV0073_CTRL_CMD, DP_GET_CAPS_UHBR_SUPPORTED, UHBR13_5))
++			rates |= DP_UHBR13_5;
++		if (NVVAL_GET(common, NV0073_CTRL_CMD, DP_GET_CAPS_UHBR_SUPPORTED, UHBR20_0))
++			rates |= DP_UHBR20;
++	}
++	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
++	return rates;
++}
++
+ static int
+-r570_dp_get_caps(struct nvkm_disp *disp, int *plink_bw, bool *pmst, bool *pwm)
++r570_dp_get_caps(struct nvkm_disp *disp, u32 display_id, int *plink_bw, bool *pmst, bool *pwm,
++		 u8 *uhbr)
+ {
+ 	NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS *ctrl;
++	u32 gpu_rates;
+ 	int ret;
+ 
+ 	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
+@@ -196,7 +439,10 @@ r570_dp_get_caps(struct nvkm_disp *disp, int *plink_bw, bool *pmst, bool *pwm)
+ 
+ 	*pmst = ctrl->bIsMultistreamSupported;
+ 	*pwm = ctrl->bHasIncreasedWatermarkLimits;
++	gpu_rates = ctrl->bFECSupported ? ctrl->UHBRSupportedByGpu : 0;
++
+ 	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
++	*uhbr = gpu_rates ? r570_dp_port_uhbr(disp, display_id, gpu_rates) : 0;
+ 	return 0;
+ }
+ 
+@@ -316,6 +562,10 @@ r570_disp = {
+ 	.bl_ctrl = r570_bl_ctrl,
+ 	.dp = {
+ 		.get_caps = r570_dp_get_caps,
++		.train_uhbr = r570_dp_train_uhbr,
++		.reset_uhbr = r570_dp_reset_uhbr,
++		.uhbr_sst = r570_dp_uhbr_sst,
++		.send_act = r570_dp_send_act,
+ 		.set_indexed_link_rates = r570_dp_set_indexed_link_rates,
+ 		.sst = r570_dp_sst,
+ 		.vcpi = r570_dp_vcpi,
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
+index 742b25a2..65d0bc3d 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/nvrm/disp.h
+@@ -256,6 +256,55 @@ typedef struct NV0073_CTRL_DP_CTRL_PARAMS {
+     NvU32 eightLaneDpcdBaseAddr;
+ } NV0073_CTRL_DP_CTRL_PARAMS;
+ 
++#define NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL (0x731383U)
++typedef struct NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL_PARAMS {
++    NvU32 subDeviceInstance;
++    NvU32 displayId;
++    NvU32 cmd;
++    NvU32 data;
++    NvU32 pollingInfo;
++    NvU32 err;
++} NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL_PARAMS;
++
++#define NV0073_CTRL_CMD_DP_SEND_ACT (0x731367U)
++typedef struct NV0073_CTRL_CMD_DP_SEND_ACT_PARAMS {
++    NvU32 subDeviceInstance;
++    NvU32 displayId;
++} NV0073_CTRL_CMD_DP_SEND_ACT_PARAMS;
++
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SETTING                                        0:0
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SETTING_TRUE                   (0x00000001U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SET                                            3:1
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SET_RESET_LINK                 (0x00000000U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SET_PRE_LT                     (0x00000001U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SET_CHNL_EQ                    (0x00000002U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SET_CDS                        (0x00000003U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_SET_POST_LT                    (0x00000004U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_POLLING                                        8:8
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_POLLING_TRUE                   (0x00000001U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_POLL                                          10:9
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_POLL_RESET_LINK                (0x00000000U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_POLL_CHNL_EQ_DONE              (0x00000001U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_POLL_CHNL_EQ_INTERLANE_ALIGN   (0x00000002U)
++#define NV0073_CTRL_DP2X_CMD_LINK_TRAINING_POLL_CDS                       (0x00000003U)
++#define NV0073_CTRL_DP2X_CMD_FORCED_DOWNSPREAD                                          16:16
++#define NV0073_CTRL_DP2X_CMD_FORCED_DOWNSPREAD_YES                        (0x00000001U)
++#define NV0073_CTRL_DP2X_CMD_SET_DOWNSPREAD                                             17:17
++#define NV0073_CTRL_DP2X_CMD_SET_DOWNSPREAD_DISABLE                       (0x00000000U)
++#define NV0073_CTRL_DP2X_DATA_LANE_COUNT                               3:0
++#define NV0073_CTRL_DP2X_DATA_LINK_BW                                  7:4
++#define NV0073_CTRL_DP2X_DATA_LINK_BW_UHBR10_0                            (0x0000000AU)
++#define NV0073_CTRL_DP2X_DATA_LINK_BW_UHBR13_5                            (0x0000000BU)
++#define NV0073_CTRL_DP2X_DATA_LINK_BW_UHBR20_0                            (0x0000000CU)
++#define NV0073_CTRL_DP2X_DATA_RESET_REASON                                9:8
++#define NV0073_CTRL_DP2X_DATA_RESET_REASON_START_LT                       (0x00000000U)
++#define NV0073_CTRL_DP2X_DATA_RESET_REASON_CHANNEL_CODING                 (0x00000002U)
++#define NV0073_CTRL_DP2X_POLLING_INFO_TRAINING_AUX_RD_INTERVAL                             6:0
++#define NV0073_CTRL_DP2X_POLLING_INFO_TRAINING_AUX_RD_INTERVAL_UNIT                        7:7
++#define NV0073_CTRL_DP2X_POLLING_INFO_TRAINING_AUX_RD_INTERVAL_UNIT_1MS   (0x00000001U)
++#define NV0073_CTRL_DP2X_POLLING_INFO_RESULT                                             31:31
++#define NV0073_CTRL_DP2X_POLLING_INFO_RESULT_DONE                         (0x00000000U)
++
+ #define NV0073_CTRL_CMD_DP_CONFIG_STREAM                   (0x731362U) /* finn: Evaluated from "(FINN_NV04_DISPLAY_COMMON_DP_INTERFACE_ID << 8) | NV0073_CTRL_CMD_DP_CONFIG_STREAM_PARAMS_MESSAGE_ID" */
+ 
+ typedef struct NV0073_CTRL_CMD_DP_CONFIG_STREAM_PARAMS {
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+index f8111b7b..586218c2 100644
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/rm.h
+@@ -92,7 +92,13 @@ struct nvkm_rm_api {
+ 		int (*bl_ctrl)(struct nvkm_disp *, unsigned display_id, bool set, int *val);
+ 
+ 		struct {
+-			int (*get_caps)(struct nvkm_disp *, int *link_bw, bool *mst, bool *wm);
++			int (*get_caps)(struct nvkm_disp *, u32 display_id, int *link_bw,
++					bool *mst, bool *wm, u8 *uhbr);
++			int (*train_uhbr)(struct nvkm_outp *);
++			int (*reset_uhbr)(struct nvkm_outp *);
++			int (*uhbr_sst)(struct nvkm_outp *, int head, u16 pbn, u16 aligned_pbn,
++					u32 hblanksym);
++			int (*send_act)(struct nvkm_outp *);
+ 			int (*set_indexed_link_rates)(struct nvkm_outp *);
+ 			int (*sst)(struct nvkm_ior *, int head, bool ef,
+ 				   u32 watermark, u32 hblanksym, u32 vblanksym);

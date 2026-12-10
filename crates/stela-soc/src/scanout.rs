@@ -142,7 +142,7 @@ impl PixelFormat {
     }
 }
 
-/// The host surface the scanout presents to: a fixed mode, 32 bits per pixel.
+/// The host surface the scanout presents to, 32 bits per pixel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,
@@ -209,8 +209,7 @@ pub const DEFAULT_REFRESH_MILLIHERTZ: u32 = 60_000;
 /// The host's presentation sink. The boot crate implements it over the GOP
 /// framebuffer; a swap is presented one row at a time.
 pub trait Scanout {
-    /// The fixed mode the one connected monitor runs. The model's EDID and
-    /// mode answers are this mode; swaps are composed onto it.
+    /// The active mode the monitor runs. Swaps are composed onto it.
     fn mode(&self) -> Mode;
     /// The monitor's refresh rate in millihertz, which the model advertises
     /// with the mode and paces the guest's display clients by.
@@ -264,6 +263,30 @@ pub trait Scanout {
     /// with one rate refuses.
     fn set_refresh(&mut self, _millihertz: u32) -> Result<()> {
         Err(refuse!("the host scanout runs one refresh rate"))
+    }
+
+    /// The dimensions and millihertz the scanout can present to macOS.
+    fn display_modes(&self) -> Vec<(Mode, u32)> {
+        let mode = self.mode();
+        self.refresh_rates()
+            .into_iter()
+            .map(|rate| (mode, rate))
+            .collect()
+    }
+
+    /// Set a published size and refresh rate. Returns the refresh the host
+    /// accepted, in millihertz. A failed change keeps the old size.
+    fn set_display_mode(&mut self, mode: Mode, millihertz: u32) -> Result<u32> {
+        if mode != self.mode() {
+            return Err(refuse!("the host scanout runs one size"));
+        }
+        self.set_refresh(millihertz)?;
+        Ok(millihertz)
+    }
+
+    /// Reports a refresh restored after an asynchronous display failure, once.
+    fn take_recovered_refresh(&mut self) -> Option<u32> {
+        None
     }
 
     /// How long ago, in nanoseconds, the monitor's last vertical blank

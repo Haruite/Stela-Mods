@@ -1,0 +1,92 @@
+Subject: drm/nouveau: attach an isolated UHBR output before arming its windows
+
+Use a core-only update to complete the SOR attach and receiver ACT before
+submitting the first new window update. The isolated modeset has already
+disabled the previous scanout, so its new raster can be applied without
+interlocking a window channel with the transport transition.
+
+Log a successful primary-window notifier during the UHBR modeset so
+the link acknowledgement and the display engine can be checked separately.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2345,6 +2345,44 @@
+ 	}
+ }
+ 
++static bool
++nv50_disp_uhbr_attach_pending(struct nv50_atom *atom)
++{
++	struct drm_connector_state *conn_state;
++	struct drm_crtc_state *crtc_state;
++	struct nouveau_encoder *encoder;
++	struct nv50_outp_atom *outp;
++	struct drm_crtc *crtc;
++	int i;
++
++	/*
++	 * Split an isolated output modeset without changing interlocks for
++	 * commits that need to update multiple outputs together.
++	 */
++	if (!atom->flush_disable || !list_is_singular(&atom->outp))
++		return false;
++
++	outp = list_first_entry(&atom->outp, struct nv50_outp_atom, head);
++	if (!outp->enabled || outp->encoder->encoder_type == DRM_MODE_ENCODER_DPMST)
++		return false;
++
++	encoder = nouveau_encoder(outp->encoder);
++	if (encoder->dcb->type != DCB_OUTPUT_DP)
++		return false;
++
++	conn_state = drm_atomic_get_new_connector_state(&atom->state, &encoder->conn->base);
++	if (!conn_state || !conn_state->crtc ||
++	    !READ_ONCE(nv50_head(conn_state->crtc)->uhbr_active))
++		return false;
++
++	for_each_new_crtc_in_state(&atom->state, crtc, crtc_state, i) {
++		if (crtc != conn_state->crtc)
++			return false;
++	}
++
++	return true;
++}
++
+ static void
+ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ {
+@@ -2491,6 +2529,16 @@
+ 		core->func->wndw.owner(core);
+ 		nv50_disp_atomic_commit_core(state, interlock, "assigning windows");
+ 		core->assign_windows = false;
++		interlock[NV50_DISP_INTERLOCK_CORE] = 0;
++	}
++
++	if (flushed && interlock[NV50_DISP_INTERLOCK_CORE] &&
++	    nv50_disp_uhbr_attach_pending(atom)) {
++		/*
++		 * Complete the output and ACT before arming the first window.
++		 * The previous scanout was disabled by the earlier update.
++		 */
++		nv50_disp_atomic_commit_core(state, interlock, "attaching UHBR before window updates");
+ 		interlock[NV50_DISP_INTERLOCK_CORE] = 0;
+ 	}
+ 
+@@ -2564,6 +2612,16 @@
+ 		if (ret) {
+ 			nv50_disp_log_wndw_timeout(wndw, asyw, ret);
+ 			nv50_disp_uhbr_window_failed(state, new_plane_state);
++		} else if (asyw->set.ntfy && new_plane_state->crtc &&
++			   new_plane_state->crtc->primary == plane) {
++			struct drm_crtc *primary_crtc = new_plane_state->crtc;
++			struct drm_crtc_state *crtc_state;
++
++			crtc_state = drm_atomic_get_new_crtc_state(state, primary_crtc);
++			if (crtc_state && drm_atomic_crtc_needs_modeset(crtc_state) &&
++			    READ_ONCE(nv50_head(primary_crtc)->uhbr_active))
++				drm_info(dev, "%s: UHBR primary window armed at %d kHz\n",
++					 primary_crtc->name, crtc_state->adjusted_mode.clock);
+ 		}
+ 	}
+ 

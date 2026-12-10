@@ -344,7 +344,7 @@ pub struct Pacing {
     pub refresh: u64,
 }
 
-/// How many swaps each pacing window samples ([`Pacing::swaps`]).
+/// How many swaps each pacing window samples with tracing enabled ([`Pacing::swaps`]).
 pub const SAMPLED_SWAPS: usize = 24;
 
 /// One sampled swap ([`Pacing::swaps`]), in counter ticks.
@@ -827,7 +827,7 @@ pub struct Methods {
     /// ([`Scanout::wants_frame`]), failed: it is not tried again until a
     /// swap is presented.
     repaint_refused: bool,
-    /// The one mode, or why the scanout's mode cannot be advertised.
+    /// The published host modes, or why the initial mode cannot be advertised.
     advertised: Result<Advertised>,
     /// Why the last call refused, with the tag and its interface row.
     last_refusal: Option<String>,
@@ -1008,7 +1008,7 @@ impl Methods {
         let size_mm = scanout.physical_size_mm();
         let monitor = scanout.monitor();
         let advertised = Advertised::of_monitor(scanout.mode(), refresh, size_mm, monitor)
-            .map(|advertised| advertised.with_rates(&scanout.refresh_rates(), size_mm))
+            .map(|advertised| advertised.with_modes(scanout.display_modes(), size_mm))
             .or_else(|refusal| {
                 let usual = super::super::scanout::DEFAULT_REFRESH_MILLIHERTZ;
                 reported.push(format!(
@@ -1110,7 +1110,7 @@ impl Methods {
         self.last_refusal.as_deref()
     }
 
-    /// Choose per-swap tracing or bounded presentation reports.
+    /// Enable per-swap tracing and timing samples in the pacing report.
     pub(super) fn set_swap_tracing(&mut self, enabled: bool) {
         self.trace_swaps = enabled;
     }
@@ -1347,6 +1347,27 @@ impl Methods {
             && let Err(reason) = scanout.flush()
         {
             self.refusal(format!("DCP scanout refused a queued frame: {reason}"));
+        }
+        if let Some(rate) = self
+            .scanout
+            .as_mut()
+            .and_then(|scanout| scanout.take_recovered_refresh())
+        {
+            let size = (self.mode.width, self.mode.height);
+            if let Some(timing) = self
+                .advertised
+                .as_ref()
+                .ok()
+                .and_then(|advertised| advertised.timing_for(size, rate))
+            {
+                self.digital_out = Some((modes::COLOR_ID, timing));
+            }
+            self.next_refresh = 0;
+            if let Err(reason) = self.publish_refresh(rate) {
+                self.refusal(format!(
+                    "DCP could not publish the recovered refresh: {reason}"
+                ));
+            }
         }
         if self.next_refresh != 0 && now < self.next_refresh {
             return;
@@ -2036,19 +2057,38 @@ impl Methods {
         self.queue(PROP_END, Packed::new().bytes(&name))
     }
 
-    /// Run the monitor at `refresh` millihertz: the scanout switches, the
-    /// vblanks take its period from the next one on, and the refresh
-    /// dictionary is published again for it.
-    fn retime(&mut self, refresh: u32) -> Result<()> {
+    /// Apply a host timing and return the rate the scanout accepted.
+    fn retime(&mut self, (width, height): (u32, u32), refresh: u32) -> Result<u32> {
         let ticks = refresh_ticks(refresh);
-        if ticks == self.refresh_ticks {
-            return Ok(());
+        let mode = Mode {
+            width,
+            height,
+            ..self.mode
+        };
+        let resized = mode != self.mode;
+        if !resized && ticks == self.refresh_ticks {
+            return Ok(refresh);
         }
-        self.scanout
+        self.settle_compose()?;
+        let accepted = self
+            .scanout
             .as_mut()
-            .ok_or_else(|| refuse!("the DCP has no scanout to set the refresh of"))?
-            .set_refresh(refresh)?;
-        self.refresh_ticks = ticks;
+            .ok_or_else(|| refuse!("the DCP has no scanout to change mode"))?
+            .set_display_mode(mode, refresh)?;
+        if resized {
+            self.mode = mode;
+            self.frame = scanout::Composed::default();
+            self.shown = None;
+            self.cursor_previewed = None;
+            self.latched = None;
+            self.next_refresh = 0;
+        }
+        self.publish_refresh(accepted)?;
+        Ok(accepted)
+    }
+
+    fn publish_refresh(&mut self, refresh: u32) -> Result<()> {
+        self.refresh_ticks = refresh_ticks(refresh);
         self.publish_property(
             DISPLAY_REFRESH,
             modes::display_refresh(self.refresh_ticks, COUNTER_HZ),
@@ -2360,33 +2400,46 @@ impl Service for Methods {
             (AP, "set_digital_out_mode") => {
                 let color = fields.u32()?;
                 let timing = fields.u32()?;
-                let rate = self
+                let mode = self
                     .advertised
                     .as_ref()
                     .ok()
                     .filter(|_| color == modes::COLOR_ID)
-                    .and_then(|advertised| advertised.refresh_of(timing));
-                let Some(rate) = rate else {
+                    .and_then(|advertised| advertised.mode_of(timing));
+                let Some((size, rate)) = mode else {
                     return self.refuse(
                         tag,
                         refuse!("set_digital_out_mode names a mode the DCP never advertised"),
                     );
                 };
-                // Another rate of the size, or the preferred one again
-                // after another: the monitor runs it and the vblanks follow.
-                let other = |timing| timing != modes::TIMING_ID;
-                if (other(timing) || self.digital_out.is_some_and(|(_, set)| other(set)))
-                    && let Err(reason) = self.retime(rate)
-                {
-                    return self.refuse(tag, reason);
-                }
+                let accepted = match self.retime(size, rate) {
+                    Ok(accepted) => accepted,
+                    Err(reason) => {
+                        self.refusal(format!(
+                            "DCP modeset to {}x{} at {rate} mHz refused: {reason}",
+                            size.0, size.1
+                        ));
+                        let packed = Packed::new().u32(LINK_UNSUPPORTED).finish(output);
+                        return self.reply(tag, packed);
+                    }
+                };
+                let active_timing = if accepted == rate {
+                    timing
+                } else {
+                    self.advertised
+                        .as_ref()
+                        .ok()
+                        .and_then(|advertised| advertised.timing_for(size, accepted))
+                        .unwrap_or(timing)
+                };
                 // A set that changes the mode is said once: a rate macOS
                 // kept for this display and set again is no fault of the
                 // rates offered.
-                if self.digital_out.replace((color, timing)) != Some((color, timing)) {
+                if self.digital_out.replace((color, active_timing)) != Some((color, active_timing))
+                {
                     self.record_log(Log::ModeSet {
-                        timing,
-                        refresh: rate,
+                        timing: active_timing,
+                        refresh: accepted,
                     });
                 }
                 let packed = Packed::new().u32(IO_RETURN_SUCCESS).finish(output);
@@ -2418,16 +2471,19 @@ impl Service for Methods {
                 self.config_frame = (fields.u32()?, fields.u32()?);
                 Ok(Step::Return(Vec::new()))
             }
-            // program_config_frame_size() (0x2a6b39c): the pipe scans out
-            // the one mode, so only its size can be programmed.
+            // program_config_frame_size() (0x2a6b39c): the AP can prepare
+            // the pipe for a published size before selecting its timing.
             (PIPE2, "program_config_frame_size") => {
                 let mode = self.mode();
-                if self.config_frame != (mode.width, mode.height) {
+                if self.config_frame != (mode.width, mode.height)
+                    && !self
+                        .advertised
+                        .as_ref()
+                        .is_ok_and(|modes| modes.has_size(self.config_frame))
+                {
                     return self.refuse(
                         tag,
-                        refuse!(
-                            "program_config_frame_size programs a frame size other than the mode's"
-                        ),
+                        refuse!("program_config_frame_size names an unpublished size"),
                     );
                 }
                 Ok(Step::Return(Vec::new()))
@@ -2802,7 +2858,7 @@ impl Methods {
         });
         self.pacing.fence_waits += u32::from(fenced != 0);
         self.pace_submit();
-        if self.pacing.swaps.len() < SAMPLED_SWAPS {
+        if self.trace_swaps && self.pacing.swaps.len() < SAMPLED_SWAPS {
             let now = self.now;
             self.pacing.swaps.push(SwapTimes {
                 swap_id,

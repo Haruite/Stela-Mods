@@ -62,8 +62,7 @@ pub const TIMING_ID: u32 = 1;
 /// The color element's ID (a separate namespace: `getVideoDataForIDs` takes
 /// both).
 pub const COLOR_ID: u32 = 2;
-/// The first of the IDs of the timings at the mode's other refresh rates,
-/// one after another, slower rates later.
+/// The first ID for the other timings, which may have a different size or rate.
 pub const OTHER_TIMING_IDS: u32 = 3;
 /// `sizeof(IOAVVideoTimingData)`: the `ElementData` restored copies and
 /// `A364`'s first argument.
@@ -723,8 +722,7 @@ pub struct Advertised {
     pub color: [u8; COLOR_BYTES],
     /// The refresh in millihertz of [`Self::timing`], the preferred mode.
     refresh: u32,
-    /// The same size at the monitor's other rates: each one's refresh and
-    /// timing record, IDs from [`OTHER_TIMING_IDS`] on.
+    /// Other sizes or rates, with timing IDs from [`OTHER_TIMING_IDS`] on.
     others: Vec<(u32, [u8; TIMING_BYTES])>,
     /// The identity is the monitor's own EDID's with the size, not the
     /// size alone.
@@ -802,22 +800,36 @@ impl Advertised {
     /// whose timing can be published, slower ones after faster: macOS
     /// offers them in Displays settings and sets one with
     /// `set_digital_out_mode`.
-    pub fn with_rates(mut self, rates: &[u32], size_mm: Option<(u32, u32)>) -> Self {
+    #[cfg(test)]
+    fn with_rates(self, rates: &[u32], size_mm: Option<(u32, u32)>) -> Self {
         let mode = Mode {
             width: get(&self.timing, 0x08),
             height: get(&self.timing, 0x28),
             format: super::super::scanout::PixelFormat::Bgra8888,
         };
-        let mut rates: Vec<u32> = rates
-            .iter()
-            .copied()
-            .filter(|&r| r != self.refresh)
-            .collect();
-        rates.sort_unstable_by(|a, b| b.cmp(a));
-        rates.dedup();
-        self.others = rates
+        self.with_modes(rates.iter().map(|&rate| (mode, rate)), size_mm)
+    }
+
+    /// Publish the other host timings the guest can select. Keep rates for
+    /// the initial size first so their IDs remain stable.
+    pub fn with_modes(
+        mut self,
+        modes: impl IntoIterator<Item = (Mode, u32)>,
+        size_mm: Option<(u32, u32)>,
+    ) -> Self {
+        let native = self.native();
+        let dims = |mode: Mode| (mode.width, mode.height);
+        let mut modes: Vec<_> = modes
             .into_iter()
-            .filter_map(|rate| Some((rate, timing_record(mode, rate, size_mm).ok()?)))
+            .filter(|&(mode, rate)| dims(mode) != native || rate != self.refresh)
+            .collect();
+        modes.sort_unstable_by_key(|&(mode, rate)| {
+            core::cmp::Reverse((dims(mode) == native, mode.width, mode.height, rate))
+        });
+        modes.dedup_by_key(|(mode, rate)| (dims(*mode), *rate));
+        self.others = modes
+            .into_iter()
+            .filter_map(|(mode, rate)| Some((rate, timing_record(mode, rate, size_mm).ok()?)))
             .collect();
         self
     }
@@ -832,17 +844,38 @@ impl Advertised {
         )
     }
 
-    /// The rates in millihertz the mode is advertised at, the preferred
-    /// one first, then the others faster first.
+    /// The rates at the initial size, preferred first, for the boot report.
     pub fn rates(&self) -> impl Iterator<Item = u32> + '_ {
-        self.timings().map(|(_, rate, _)| rate)
+        self.timings().filter_map(|(_, rate, timing)| {
+            ((get(timing, 0x08), get(timing, 0x28)) == self.native()).then_some(rate)
+        })
     }
 
     /// The refresh in millihertz of the advertised timing `timing`.
+    #[cfg(test)]
     pub fn refresh_of(&self, timing: u32) -> Option<u32> {
+        self.mode_of(timing).map(|(_, rate)| rate)
+    }
+
+    /// The width, height and refresh rate of a published timing.
+    pub fn mode_of(&self, timing: u32) -> Option<((u32, u32), u32)> {
+        let (_, rate, record) = self.timings().find(|&(id, _, _)| id == timing)?;
+        Some(((get(record, 0x08), get(record, 0x28)), rate))
+    }
+
+    /// The advertised timing ID of a size and refresh the scanout runs.
+    pub fn timing_for(&self, size: (u32, u32), refresh: u32) -> Option<u32> {
         self.timings()
-            .find(|&(id, _, _)| id == timing)
-            .map(|(_, rate, _)| rate)
+            .find(|&(_, rate, record)| {
+                rate == refresh && (get(record, 0x08), get(record, 0x28)) == size
+            })
+            .map(|(id, _, _)| id)
+    }
+
+    /// Whether the pipe can be configured for the dimensions of a timing.
+    pub fn has_size(&self, size: (u32, u32)) -> bool {
+        self.timings()
+            .any(|(_, _, record)| (get(record, 0x08), get(record, 0x28)) == size)
     }
 
     /// The video records for `(timing, color)` IDs, when both are

@@ -1,0 +1,36 @@
+Subject: drm/nouveau: detach a stalled UHBR primary without its interlock
+
+Once a primary window has stopped acknowledging UHBR flips, its
+interlock can also stall the core update used to detach the output.
+Queue the window clear independently and let the core disable the
+output without waiting on the failed channel. Healthy outputs keep
+their usual interlocks.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -2450,6 +2450,24 @@
+ 			continue;
+ 
+ 		nv50_wndw_flush_clr(wndw, interlock, atom->flush_disable, asyw);
++		if (atom->flush_disable && wndw->interlock.type == NV50_DISP_INTERLOCK_WNDW &&
++		    wndw->func->update) {
++			struct drm_crtc *old_crtc = drm_atomic_get_old_plane_state(state, plane)->crtc;
++
++			if (old_crtc && old_crtc->primary == plane &&
++			    READ_ONCE(nv50_head(old_crtc)->uhbr_scanout_failed)) {
++				u32 window_only[NV50_DISP_INTERLOCK__SIZE] = {};
++				int ret = wndw->func->update(wndw, window_only);
++
++				/*
++				 * Teardown of a failed scanout cannot wait on
++				 * the same window that stopped acknowledging flips.
++				 */
++				interlock[NV50_DISP_INTERLOCK_WNDW] &= ~wndw->interlock.data;
++				drm_info(dev, "%s: detaching UHBR without the stalled primary interlock (%d)\n",
++					 old_crtc->name, ret);
++			}
++		}
+ 	}
+ 
+ 	/* Disable output path(s). */

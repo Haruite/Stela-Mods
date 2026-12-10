@@ -1,0 +1,134 @@
+Subject: [PATCH] drm/nouveau: retire the UHBR payload before releasing the link
+
+On a 128b/132b modeset, clear the transmitter timeslots and receiver
+payload first. Keep the receiver powered through the display core
+update, then send and wait for the deallocation ACT before releasing the
+output. Only put the receiver into D3 if its output is staying off.
+
+This follows the detach order in NVIDIA's 570.144 DisplayPort library
+and leaves the original 8b/10b disable path in place. The previous UHBR
+path turned off the receiver and left the transmitter payload assigned
+before detaching the head. On the first modeset after 4K 240 Hz, Nouveau timed
+out waiting for the core notifier and the modeset stopped the boot.
+
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -348,10 +348,6 @@
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+-	if (outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw)) {
+-		if (!drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0))
+-			nvif_outp_dp_send_act(&outp->outp);
+-	}
+ 	nouveau_dp_set_power(aux, DP_SET_POWER_D3);
+ 	outp->dp.lt.nr = 0;
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+@@ -629,6 +625,53 @@
+ 	return ret;
+ }
+ 
++/*
++ * The source and receiver payloads must be removed while the link is still
++ * powered. Leave ACT and power-down until after the core detaches the head.
++ */
++bool
++nouveau_dp_uhbr_prepare_disable(struct nouveau_encoder *outp, int head)
++{
++	struct drm_dp_aux *aux = &outp->conn->aux;
++	bool active;
++	int ret;
++
++	mutex_lock(&outp->dp.hpd_irq_lock);
++	active = outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw);
++	if (active) {
++		ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0);
++		if (!ret)
++			ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0);
++		if (ret)
++			drm_dbg_kms(aux->drm_dev, "%s: UHBR payload deallocation failed: %d\n",
++				    outp->conn->base.name, ret);
++	}
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++	return active;
++}
++
++bool
++nouveau_dp_uhbr_complete_disable(struct nouveau_encoder *outp)
++{
++	struct drm_dp_aux *aux = &outp->conn->aux;
++	bool active;
++	int ret;
++
++	mutex_lock(&outp->dp.hpd_irq_lock);
++	active = outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw);
++	if (active) {
++		ret = nvif_outp_dp_send_act(&outp->outp);
++		if (!ret)
++			ret = drm_dp_dpcd_poll_act_handled(aux, 80);
++		if (ret)
++			drm_dbg_kms(aux->drm_dev, "%s: UHBR deallocation ACT failed: %d\n",
++				    outp->conn->base.name, ret);
++		outp->dp.lt.nr = 0;
++	}
++	mutex_unlock(&outp->dp.hpd_irq_lock);
++	return active;
++}
++
+ static bool
+ nouveau_dp_link_check_locked(struct nouveau_encoder *outp)
+ {
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -162,6 +162,8 @@
+ int nouveau_dp_uhbr_enable(struct nouveau_encoder *, int head,
+ 			  const struct drm_display_mode *, u8 bpc);
+ int nouveau_dp_uhbr_finish(struct nouveau_encoder *);
++bool nouveau_dp_uhbr_prepare_disable(struct nouveau_encoder *, int head);
++bool nouveau_dp_uhbr_complete_disable(struct nouveau_encoder *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);
+ bool nouveau_dp_link_check(struct nouveau_connector *);
+ void nouveau_dp_irq(struct work_struct *);
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -1590,7 +1590,8 @@
+ 		nv_encoder->hdmi.enabled = false;
+ 	}
+ 
+-	if (nv_encoder->dcb->type == DCB_OUTPUT_DP)
++	if (nv_encoder->dcb->type == DCB_OUTPUT_DP &&
++	    !nouveau_dp_uhbr_prepare_disable(nv_encoder, head->base.index))
+ 		nouveau_dp_power_down(nv_encoder);
+ 
+ 	if (head->func->display_id)
+@@ -2196,7 +2197,12 @@
+ 				outp->enabled = outp->disabled = false;
+ 			} else {
+ 				if (outp->disabled) {
++					bool uhbr = nv_encoder->dcb->type == DCB_OUTPUT_DP &&
++						    nouveau_dp_uhbr_complete_disable(nv_encoder);
++
+ 					nvif_outp_release(&nv_encoder->outp);
++					if (uhbr && !outp->set.mask)
++						nouveau_dp_power_down(nv_encoder);
+ 					outp->disabled = false;
+ 				}
+ 			}
+diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+--- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
++++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
+@@ -160,8 +160,9 @@
+ 		.bMST = true,
+ 		.hBlankSym = hblanksym,
+ 		.MST = {
+-			.slotStart = pbn ? 0 : 1,
+-			.slotEnd = pbn ? 63 : 0,
++			/* The slot range is empty when its count is zero. */
++			.slotStart = 0,
++			.slotEnd = pbn ? 63 : U32_MAX,
+ 			.PBN = pbn,
+ 			.Timeslice = aligned_pbn,
+ 		},

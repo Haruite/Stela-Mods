@@ -1090,7 +1090,10 @@ fn the_completion_marker_publishes_without_the_driver_or_an_interrupt() {
     unsafe { &*marker }.store(1, Ordering::SeqCst);
     assert!(!GateService::signaled(&shared));
     unsafe { &*marker }.store(2, Ordering::SeqCst);
-    assert!(GateService::signaled(&shared), "the earlier submission is done");
+    assert!(
+        GateService::signaled(&shared),
+        "the earlier submission is done"
+    );
     assert!(GateService::awaits_completion(&shared));
     let woken = gate_call(&mut memory, Operation::Poll, &[], 16);
     GateService::serve(&shared, connection, woken, &mut memory).unwrap();
@@ -1108,6 +1111,9 @@ fn the_completion_marker_publishes_without_the_driver_or_an_interrupt() {
     let woken = gate_call(&mut memory, Operation::Poll, &[], 16);
     GateService::serve(&shared, connection, woken, &mut memory).unwrap();
     assert_eq!(polled(&mut memory, woken), 2);
+    // The waiter's notification queues a driver look even though the poll
+    // can already return the published result.
+    shared.interrupted();
     // A lost device's marker is cleared before any turn can replace it.
     shared.try_turn().unwrap().device().mark_lost();
     drop(shared.try_turn());

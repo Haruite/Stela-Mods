@@ -52,7 +52,7 @@
 //! again ([`Display::watch`]), as Linux's fbdev helper does on a hot-plug
 //! event, and one connected after the take joins the picture if it can,
 //! scaled as at the take.
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use core::ffi::c_void;
 use core::ops::Range;
 use core::ptr::{self, NonNull};
@@ -104,6 +104,11 @@ const SCALE_ASPECT: u64 = 3;
 /// DRM's standard connector property holding the monitor's EDID as a blob
 /// (`drm_connector_update_edid_property`), 0 when it has none.
 const EDID: &[u8] = b"EDID";
+/// A set can complete while its link has failed to train.
+const LINK_STATUS: &[u8] = b"link-status";
+const LINK_BAD: u64 = 1;
+/// Nouveau's largest 8b/10b clock at its minimum output depth, in kHz.
+const LEGACY_DP_CLOCK: &[u8] = b"legacy DP clock";
 /// The longest EDID read: 256 blocks of 128 bytes.
 const EDID_BYTES: u32 = 256 * 128;
 /// A property's values read: the scaling mode has four.
@@ -113,6 +118,7 @@ const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
 const BYTES_PER_PIXEL: u32 = 4;
 /// `EBUSY`, as a negative result.
 const BUSY: i64 = -16;
+const IO_ERROR: i64 = -5;
 /// Hotplug may change a list between its size query and its data query.
 const ENUMERATION_ATTEMPTS: usize = 8;
 
@@ -357,6 +363,10 @@ pub enum Error {
     Allocation,
     /// The display does not run the refresh rate asked for.
     NoRate,
+    /// This timing needs UHBR and the guest has yet to present its first frame.
+    UhbrBeforeFirstFrame,
+    /// The mode was set but the connector reported a failed link.
+    LinkFailed,
 }
 
 /// A DRM primary node of the bound GPU.
@@ -478,12 +488,22 @@ pub struct Display<D> {
     dark: bool,
     /// The power [`Self::set_power`] asked for, not yet requested.
     power: Option<bool>,
-    /// The first output's modes of the display's size the guest can be told
-    /// of, fastest first, one a refresh: the rates [`Self::set_refresh`]
-    /// switches between.
+    /// The first output's available modes of the boot size.
     rates: Vec<ModeInfo>,
+    /// Other progressive modes that fit the reserved scanout buffers.
+    other_modes: Vec<ModeInfo>,
     /// The mode [`Self::set_refresh`] asked for, not yet set.
     retime: Option<ModeInfo>,
+    /// Keep the boot timing until a frame is ready to present.
+    wait_for_first_frame: bool,
+    /// The pacing connector's largest legacy DisplayPort pixel clock.
+    legacy_clock: Option<u32>,
+    /// The last legacy timing that ran on the pacing connector.
+    legacy_mode: Option<ModeInfo>,
+    /// The refresh restored after an UHBR scanout failure.
+    recovered_refresh: Option<u32>,
+    /// A failed UHBR rollback is still waiting for a successful modeset.
+    recovering_uhbr: bool,
     /// The connectors read since [`Self::listings`] last gave them: those
     /// connected at the take, and each one a look showed or gave up on.
     listings: Vec<Listing>,
@@ -857,6 +877,15 @@ pub enum Wanted {
     Size((u32, u32)),
 }
 
+/// Which timing to try first when taking the pacing output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitialTiming {
+    HighestRefresh,
+    /// Begin with a legacy DP timing where the driver reports a limit and offers one.
+    /// Keep the boot timing until the first frame is ready to present.
+    LegacyDpUntilFirstFrame,
+}
+
 fn size_of_mode(mode: &ModeInfo) -> (u32, u32) {
     (u32::from(mode.hdisplay), u32::from(mode.vdisplay))
 }
@@ -1102,9 +1131,11 @@ fn letterbox(picture: (u32, u32), native: (u32, u32)) -> (u32, u32) {
     }
 }
 
-/// Connector `id`'s "scaling mode" property, where it offers both no
-/// scaling and "Full aspect". Reading it does not probe the connector.
-fn scaler<D: Drm>(drm: &mut D, id: u32) -> Result<Option<u32>, Error> {
+/// Connector properties and their current values, without a connector probe.
+fn connector_properties<D: Drm>(
+    drm: &mut D,
+    id: u32,
+) -> Result<impl Iterator<Item = (u32, u64)> + use<D>, Error> {
     let mut sized = ObjectProperties {
         id,
         kind: OBJECT_CONNECTOR,
@@ -1121,8 +1152,24 @@ fn scaler<D: Drm>(drm: &mut D, id: u32) -> Result<Option<u32>, Error> {
         kind: OBJECT_CONNECTOR,
     };
     call(drm, OBJECT_PROPERTIES, &mut described)?;
-    properties.truncate(described.count as usize);
-    for property in properties {
+    Ok(properties
+        .into_iter()
+        .zip(values)
+        .take(described.count as usize))
+}
+
+fn property_name(info: &PropertyInfo) -> &[u8] {
+    &info.name[..info
+        .name
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(info.name.len())]
+}
+
+/// Connector `id`'s "scaling mode" property, where it offers both no
+/// scaling and "Full aspect".
+fn scaler<D: Drm>(drm: &mut D, id: u32) -> Result<Option<u32>, Error> {
+    for (property, _) in connector_properties(drm, id)? {
         let mut offered = [0u64; PROPERTY_VALUES];
         let mut info = PropertyInfo {
             values: offered.as_mut_ptr() as u64,
@@ -1131,10 +1178,10 @@ fn scaler<D: Drm>(drm: &mut D, id: u32) -> Result<Option<u32>, Error> {
             ..PropertyInfo::default()
         };
         call(drm, GET_PROPERTY, &mut info)?;
-        let length = info.name.iter().position(|&byte| byte == 0);
-        let name = &info.name[..length.unwrap_or(info.name.len())];
         let offered = &offered[..PROPERTY_VALUES.min(info.value_count as usize)];
-        if name == SCALING_MODE && offered.contains(&SCALE_NONE) && offered.contains(&SCALE_ASPECT)
+        if property_name(&info) == SCALING_MODE
+            && offered.contains(&SCALE_NONE)
+            && offered.contains(&SCALE_ASPECT)
         {
             return Ok(Some(property));
         }
@@ -1146,31 +1193,13 @@ fn scaler<D: Drm>(drm: &mut D, id: u32) -> Result<Option<u32>, Error> {
 /// last read it from the monitor: `None` when it has none or one longer
 /// than [`EDID_BYTES`]. Reading it does not probe the connector.
 fn edid<D: Drm>(drm: &mut D, id: u32) -> Result<Option<Vec<u8>>, Error> {
-    let mut sized = ObjectProperties {
-        id,
-        kind: OBJECT_CONNECTOR,
-        ..ObjectProperties::default()
-    };
-    call(drm, OBJECT_PROPERTIES, &mut sized)?;
-    let mut properties = list::<u32>(sized.count)?;
-    let mut values = list::<u64>(sized.count)?;
-    let mut described = ObjectProperties {
-        properties: properties.as_mut_ptr() as u64,
-        values: values.as_mut_ptr() as u64,
-        count: properties.len() as u32,
-        id,
-        kind: OBJECT_CONNECTOR,
-    };
-    call(drm, OBJECT_PROPERTIES, &mut described)?;
-    let count = (described.count as usize).min(properties.len());
-    for (&property, &value) in properties[..count].iter().zip(&values[..count]) {
+    for (property, value) in connector_properties(drm, id)? {
         let mut info = PropertyInfo {
             id: property,
             ..PropertyInfo::default()
         };
         call(drm, GET_PROPERTY, &mut info)?;
-        let length = info.name.iter().position(|&byte| byte == 0);
-        if &info.name[..length.unwrap_or(info.name.len())] != EDID {
+        if property_name(&info) != EDID {
             continue;
         }
         let Ok(blob) = u32::try_from(value) else {
@@ -1196,6 +1225,40 @@ fn edid<D: Drm>(drm: &mut D, id: u32) -> Result<Option<Vec<u8>>, Error> {
         };
         call(drm, GET_BLOB, &mut read)?;
         return Ok((read.length == asked.length).then_some(bytes));
+    }
+    Ok(None)
+}
+
+fn link_failed<D: Drm>(drm: &mut D, connector: u32) -> Result<bool, Error> {
+    for (property, value) in connector_properties(drm, connector)? {
+        if value != LINK_BAD {
+            continue;
+        }
+        let mut info = PropertyInfo {
+            id: property,
+            ..PropertyInfo::default()
+        };
+        call(drm, GET_PROPERTY, &mut info)?;
+        if property_name(&info) == LINK_STATUS {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn legacy_dp_clock<D: Drm>(drm: &mut D, connector: u32) -> Result<Option<u32>, Error> {
+    for (property, value) in connector_properties(drm, connector)? {
+        if value == 0 {
+            continue;
+        }
+        let mut info = PropertyInfo {
+            id: property,
+            ..PropertyInfo::default()
+        };
+        call(drm, GET_PROPERTY, &mut info)?;
+        if property_name(&info) == LEGACY_DP_CLOCK {
+            return Ok(u32::try_from(value).ok());
+        }
     }
     Ok(None)
 }
@@ -1471,8 +1534,20 @@ impl<D: Drm> Display<D> {
     /// every other: the first refusal is the take's answer only when no
     /// other output can give the mode, or, for [`Wanted::Size`], none can
     /// give that size.
-    pub fn take_fitting(mut drm: D, wanted: Wanted, fits: Fits<'_>) -> Result<Self, Error> {
+    pub fn take_fitting(drm: D, wanted: Wanted, fits: Fits<'_>) -> Result<Self, Error> {
+        Self::take_with_timing(drm, wanted, fits, InitialTiming::HighestRefresh)
+    }
+
+    /// Take the output with the requested initial timing preference. Every
+    /// untried timing remains available for a later mode change.
+    pub fn take_with_timing(
+        mut drm: D,
+        wanted: Wanted,
+        fits: Fits<'_>,
+        initial: InitialTiming,
+    ) -> Result<Self, Error> {
         let (crtcs, connectors) = resources(&mut drm)?;
+        let prefer_legacy = initial == InitialTiming::LegacyDpUntilFirstFrame;
         let mut usable = Vec::new();
         let mut others = Vec::new();
         let mut dark = Vec::new();
@@ -1483,7 +1558,12 @@ impl<D: Drm> Display<D> {
                 false => 0,
             };
             if reach != 0 {
-                usable.push((id, found, reach));
+                let limit = if prefer_legacy {
+                    legacy_dp_clock(&mut drm, id).ok().flatten()
+                } else {
+                    None
+                };
+                usable.push((id, found, reach, limit));
                 continue;
             }
             // Encoders that reach no controller stay so. A connected output
@@ -1502,17 +1582,36 @@ impl<D: Drm> Display<D> {
             }
         }
         // What the firmware lit first, then DRM's order.
-        usable.sort_by_key(|(_, found, _)| !found.lit);
+        usable.sort_by_key(|(_, found, _, _)| !found.lit);
         // The outputs the driver refused to set as the one that gives the
         // mode, each with its answer.
         let mut refusals: Vec<(u32, Error)> = Vec::new();
         loop {
             let refused = |id: u32| refusals.iter().find(|(output, _)| *output == id);
-            let able: Vec<&(u32, Output, u32)> = usable
+            let able: Vec<_> = usable
                 .iter()
-                .filter(|(id, _, _)| refused(*id).is_none())
+                .filter(|(id, _, _, _)| refused(*id).is_none())
                 .collect();
-            let modes: Vec<&[ModeInfo]> = able.iter().map(|(_, found, _)| &*found.modes).collect();
+            let boot_modes: Vec<Cow<'_, [ModeInfo]>> = able
+                .iter()
+                .map(|(_, found, _, limit)| match limit {
+                    Some(limit) => {
+                        let legacy: Vec<_> = found
+                            .modes
+                            .iter()
+                            .copied()
+                            .filter(|mode| mode.clock <= *limit)
+                            .collect();
+                        if legacy.is_empty() {
+                            Cow::Borrowed(found.modes.as_slice())
+                        } else {
+                            Cow::Owned(legacy)
+                        }
+                    }
+                    None => Cow::Borrowed(found.modes.as_slice()),
+                })
+                .collect();
+            let modes: Vec<&[ModeInfo]> = boot_modes.iter().map(AsRef::as_ref).collect();
             let planned = plan(&modes, wanted, fits).filter(|&(size, _)| {
                 refusals.is_empty() || !matches!(wanted, Wanted::Size(only) if only != size)
             });
@@ -1527,17 +1626,15 @@ impl<D: Drm> Display<D> {
             // give leaves the size alone to name it.
             let edid = edid(&mut drm, giver.0).ok().flatten();
             let preferred = giver.1.modes.iter().any(|mode| mode.kind & PREFERRED != 0);
-            let rates = rates_of(&giver.1.modes, size, fits);
+            let legacy_clock = giver.3;
+            let rates = rates_of(modes[first], size, fits);
             let mut heads: Vec<Head> = Vec::new();
             let mut others = others.clone();
             let mut listings = dark.clone();
             let (mut smaller, mut scaling_refused) = (0, None);
-            let rest = able
-                .iter()
-                .enumerate()
-                .filter(|&(index, _)| index != first)
-                .map(|(_, output)| *output);
-            for (id, found, reach) in core::iter::once(giver).chain(rest) {
+            let rest = (0..able.len()).filter(|&index| index != first);
+            for index in core::iter::once(first).chain(rest) {
+                let (id, found, reach, _) = able[index];
                 let (id, reach) = (*id, *reach);
                 let free =
                     free_crtc(reach, &crtcs, &heads).zip(free_encoder(&found.encoders, &heads));
@@ -1550,7 +1647,10 @@ impl<D: Drm> Display<D> {
                 };
                 let (run, role, verdicts) = match heads.first() {
                     None => {
-                        let run = mode_of(&found.modes, size, fits);
+                        let run = rates
+                            .first()
+                            .copied()
+                            .or_else(|| mode_of(modes[index], size, fits));
                         let why = |other| lost(&modes, wanted, fits, size, other);
                         let verdicts = match &run {
                             Some(set) => listing::gives(&found.modes, size, set, fits, &why),
@@ -1558,7 +1658,7 @@ impl<D: Drm> Display<D> {
                         };
                         (run.map(|mode| (mode, None)), Role::Gives, verdicts)
                     }
-                    Some(shown) => match follow(&mut drm, id, &found.modes, size, shown.mode) {
+                    Some(shown) => match follow(&mut drm, id, modes[index], size, shown.mode) {
                         Ok(follow) => {
                             let verdicts = listing::follows(&found.modes, size, follow.runs());
                             let role = follow.role();
@@ -1604,13 +1704,15 @@ impl<D: Drm> Display<D> {
             // picture at a later look: its link may train at a later set.
             for &(id, error) in &refusals {
                 others.push((id, 1));
-                if let Some((_, found, _)) = usable.iter().find(|(output, _, _)| *output == id) {
+                if let Some((_, found, _, _)) =
+                    usable.iter().find(|(output, _, _, _)| *output == id)
+                {
                     let verdicts = listing::follows(&found.modes, size, None);
                     let role = Role::Dark(Dark::Refused(error));
                     listings.push(listed(&mut drm, id, found, size, role, &verdicts));
                 }
             }
-            let display = match Self::run(drm, heads, crtcs.clone(), others, listings) {
+            let mut display = match Self::run(drm, heads, crtcs.clone(), others, listings, rates) {
                 Ok(display) => display,
                 Err(Failed {
                     drm: node,
@@ -1623,16 +1725,43 @@ impl<D: Drm> Display<D> {
                 }
                 Err(Failed { error, .. }) => return Err(error),
             };
-            // The rates hold the mode set, which may be one that does not fit.
-            let rates = match display.heads[0].mode {
-                set if rates.iter().any(|mode| refresh(mode) == refresh(&set)) => rates,
-                set => alloc::vec![set],
-            };
+            let running = display.heads[0].mode;
+            if let Some(limit) = legacy_clock
+                && running.clock <= limit
+            {
+                display.legacy_mode = Some(running);
+                for mode in rates_of(&giver.1.modes, size, fits) {
+                    if mode.clock > limit
+                        && !display
+                            .rates
+                            .iter()
+                            .any(|run| refresh(run) == refresh(&mode))
+                    {
+                        display.rates.push(mode);
+                    }
+                }
+            }
+            let other_modes = giver
+                .1
+                .modes
+                .iter()
+                .copied()
+                .filter(|mode| {
+                    let (width, height) = size_of_mode(mode);
+                    (width, height) != size
+                        && width <= size.0
+                        && height <= size.1
+                        && mode.flags & INTERLACED == 0
+                        && fits(width, height, refresh(mode))
+                })
+                .collect();
             return Ok(Self {
                 size_mm: (width != 0 && height != 0).then_some((width, height)),
                 edid,
                 preferred,
-                rates,
+                other_modes,
+                wait_for_first_frame: display.legacy_mode.is_some(),
+                legacy_clock,
                 smaller,
                 refused: scaling_refused.or(display.refused),
                 ..display
@@ -1640,15 +1769,16 @@ impl<D: Drm> Display<D> {
         }
     }
 
-    /// Set the first of `heads`, then the others, on the first of three
-    /// new buffers of the first's size. A failure gives the node back,
-    /// every buffer made given back and no controller left set.
+    /// Set the first of `heads` at the first rate the driver accepts,
+    /// then set the other heads. All use three buffers of the first's size.
+    /// A failure gives the node and its buffers back with no controller set.
     fn run(
         mut drm: D,
         mut heads: Vec<Head>,
         crtcs: Vec<u32>,
         mut others: Vec<(u32, u8)>,
         listings: Vec<Listing>,
+        rates: Vec<ModeInfo>,
     ) -> Result<Self, Failed<D>> {
         let failed = |drm: D, error: Error| Failed {
             drm,
@@ -1698,17 +1828,51 @@ impl<D: Drm> Display<D> {
             dark: false,
             power: None,
             rates: Vec::new(),
+            other_modes: Vec::new(),
             retime: None,
+            wait_for_first_frame: false,
+            legacy_clock: None,
+            legacy_mode: None,
+            recovered_refresh: None,
+            recovering_uhbr: false,
             listings,
             looked: None,
         };
-        if let Err(error) = display.set_mode(0) {
+        // The planned mode can be a fallback with no advertisable rates.
+        let candidates = if rates.first() == Some(&mode) {
+            rates
+        } else {
+            alloc::vec![mode]
+        };
+        let mut candidates = candidates.into_iter();
+        let mut first_refusal = None;
+        let selected = candidates.find(|&candidate| {
+            display.heads[0].mode = candidate;
+            match display.set_mode(0) {
+                Ok(()) => true,
+                Err(error) => {
+                    first_refusal.get_or_insert(error);
+                    false
+                }
+            }
+        });
+        let Some(selected) = selected else {
             release_all(&mut display.drm, &display.buffers);
             return Err(Failed {
                 first: Some(display.heads[0].connector),
                 drm: display.drm,
-                error,
+                error: first_refusal.unwrap_or(Error::NoOutput),
             });
+        };
+        display.refresh = refresh(&selected);
+        display.rates = core::iter::once(selected).chain(candidates).collect();
+        if first_refusal.is_some()
+            && let Some(listing) = display
+                .listings
+                .iter_mut()
+                .find(|listing| listing.connector == display.heads[0].connector)
+        {
+            listing.runs_at(display.refresh);
         }
         for head in rest {
             display.heads.push(head);
@@ -1764,7 +1928,14 @@ impl<D: Drm> Display<D> {
             mode: head.mode,
             ..Crtc::default()
         };
-        call(&mut self.drm, SET_CRTC, &mut set)
+        call(&mut self.drm, SET_CRTC, &mut set)?;
+        if link_failed(&mut self.drm, connectors).unwrap_or(false) {
+            // The kernel committed this CRTC even though the output failed.
+            // Turn it off before trying another timing or returning buffers.
+            let _ = self.crtc_off(index);
+            return Err(Error::LinkFailed);
+        }
+        Ok(())
     }
 
     /// Turn head `index`'s controller off.
@@ -2034,6 +2205,9 @@ impl<D: Drm> Display<D> {
             return Err(error);
         }
         self.heads[index].off = false;
+        if index == 0 && self.recovering_uhbr {
+            self.finish_uhbr_recovery(mode);
+        }
         Ok(Restore::Set {
             scaled: scaling.is_some(),
         })
@@ -2175,6 +2349,11 @@ impl<D: Drm> Display<D> {
     /// The mode's refresh in millihertz.
     pub fn refresh_millihertz(&self) -> u32 {
         self.refresh
+    }
+
+    /// The rate accepted for the display, including a timing queued for the boot CPU.
+    pub fn accepted_refresh_millihertz(&self) -> u32 {
+        self.retime.as_ref().map_or(self.refresh, refresh)
     }
 
     /// When the first output's last vertical blank began, in nanoseconds
@@ -2354,52 +2533,186 @@ impl<D: Drm> Display<D> {
     pub fn queued(&self) -> bool {
         self.queued
             || self.power.is_some()
-            || self.retime.is_some()
+            || (!self.wait_for_first_frame && self.retime.is_some())
             || self.heads.iter().any(|head| head.behind)
     }
 
-    /// The refresh rates in millihertz the display runs its size at, fastest
-    /// first; the current one among them.
+    /// Progressive modes the first output can show using the existing buffers.
+    /// Mirrored outputs keep their common size.
+    pub fn modes(&self) -> impl Iterator<Item = ((u32, u32), u32)> + '_ {
+        self.rates
+            .iter()
+            .chain(&self.other_modes)
+            .map(|mode| (size_of_mode(mode), refresh(mode)))
+            .filter(|&(size, _)| self.heads.len() == 1 || size == self.size())
+    }
+
+    /// The refresh rates in millihertz of the current size, fastest first.
     pub fn refresh_rates(&self) -> Vec<u32> {
-        self.rates.iter().map(refresh).collect()
+        let mut rates: Vec<_> = self
+            .modes()
+            .filter_map(|(size, rate)| (size == self.size()).then_some(rate))
+            .collect();
+        rates.sort_unstable_by(|a, b| b.cmp(a));
+        rates.dedup();
+        rates
     }
 
     /// Run the first output at `millihertz`, one of [`Self::refresh_rates`]:
     /// at once where a request completes now, else at the next flush that
-    /// may. A rate it does not run is refused. The other outputs keep their
-    /// own modes and take its frames at their own blanks.
+    /// may. While waiting for the first frame, a saved UHBR timing keeps
+    /// the running legacy rate. A rate it does not offer is refused. The other outputs
+    /// keep their own modes and take its frames at their own blanks.
     pub fn set_refresh(&mut self, millihertz: u32) -> Result<(), Error> {
-        let Some(&mode) = self.rates.iter().find(|mode| refresh(mode) == millihertz) else {
+        let Some(mode) = self.mode_at(self.size(), millihertz) else {
             return Err(Error::NoRate);
         };
+        if self.uhbr_before_first_frame(&mode) {
+            self.retime = None;
+            return Ok(());
+        }
         self.retime = Some(mode);
         self.apply_retime()
+    }
+
+    fn uhbr_before_first_frame(&self, mode: &ModeInfo) -> bool {
+        self.wait_for_first_frame && self.legacy_clock.is_some_and(|limit| mode.clock > limit)
+    }
+
+    fn mode_at(&self, size: (u32, u32), millihertz: u32) -> Option<ModeInfo> {
+        self.rates
+            .iter()
+            .chain(&self.other_modes)
+            .copied()
+            .find(|mode| size_of_mode(mode) == size && refresh(mode) == millihertz)
+    }
+
+    /// Switch the viewport of a single live output, reusing its buffers.
+    /// Same-size changes follow [`Self::set_refresh`] and may wait for a flush.
+    pub fn set_size(&mut self, size: (u32, u32), millihertz: u32) -> Result<(), Error> {
+        if size == self.size() {
+            return self.set_refresh(millihertz);
+        }
+        let Some(mode) = self.mode_at(size, millihertz) else {
+            return Err(Error::NoRate);
+        };
+        if self.uhbr_before_first_frame(&mode) {
+            return Err(Error::UhbrBeforeFirstFrame);
+        }
+        if self.dark || self.heads[0].lost || self.heads[0].off || self.heads.len() != 1 {
+            return Err(Error::NoOutput);
+        }
+        self.switch_first(mode)?;
+        self.retime = None;
+        (self.width, self.height) = size;
+        self.queued = false;
+        self.stale = core::array::from_fn(|_| 0..self.height as usize);
+        Ok(())
     }
 
     /// Set the mode [`Self::set_refresh`] asked for, where a request
     /// completes now. A dark display takes it when it is lit again.
     fn apply_retime(&mut self) -> Result<(), Error> {
-        if !self.drm.immediate() {
+        if self.wait_for_first_frame || !self.drm.immediate() {
             return Ok(());
         }
         let Some(mode) = self.retime.take() else {
             return Ok(());
         };
-        let previous = core::mem::replace(&mut self.heads[0].mode, mode);
         if self.dark || self.heads[0].lost {
+            self.heads[0].mode = mode;
             self.refresh = refresh(&mode);
             return Ok(());
         }
+        self.switch_first(mode)
+    }
+
+    fn switch_first(&mut self, mode: ModeInfo) -> Result<(), Error> {
+        let previous = core::mem::replace(&mut self.heads[0].mode, mode);
         match self.set_mode(0) {
             Ok(()) => {
                 self.refresh = refresh(&mode);
+                if self.legacy_clock.is_some_and(|limit| mode.clock <= limit) {
+                    self.legacy_mode = Some(mode);
+                }
                 Ok(())
             }
             Err(error) => {
                 self.heads[0].mode = previous;
+                if error == Error::LinkFailed {
+                    let uhbr = self.legacy_clock.is_some_and(|limit| mode.clock > limit);
+                    match self.set_mode(0) {
+                        Ok(()) if uhbr => self.finish_uhbr_recovery(previous),
+                        Ok(()) => {}
+                        Err(recovery_error) => {
+                            self.heads[0].off = true;
+                            self.heads[0].lost = true;
+                            self.heads[0].tries = if uhbr && recovery_error == Error::LinkFailed {
+                                RESTORE_TRIES
+                            } else {
+                                0
+                            };
+                            if uhbr {
+                                self.recovering_uhbr = true;
+                                self.recovered_refresh = None;
+                            }
+                        }
+                    }
+                }
                 Err(error)
             }
         }
+    }
+
+    fn recover_uhbr_flip(&mut self, limit: u32) -> Result<(), Error> {
+        let size = self.size();
+        let legacy = self
+            .legacy_mode
+            .filter(|mode| size_of_mode(mode) == size)
+            .or_else(|| {
+                self.rates
+                    .iter()
+                    .chain(&self.other_modes)
+                    .filter(|mode| size_of_mode(mode) == size && mode.clock <= limit)
+                    .max_by_key(|mode| refresh(mode))
+                    .copied()
+            });
+        let mut tries = 0;
+        if let Some(mode) = legacy {
+            self.heads[0].mode = mode;
+            match self.set_mode(0) {
+                Ok(()) => {
+                    self.finish_uhbr_recovery(mode);
+                    return Ok(());
+                }
+                Err(Error::LinkFailed) => {
+                    // A complete legacy modeset already failed on this connection.
+                    // Wait for a reconnect before submitting it again.
+                    tries = RESTORE_TRIES;
+                }
+                Err(_) => {}
+            }
+        }
+        self.heads[0].off = true;
+        self.heads[0].lost = true;
+        self.heads[0].tries = tries;
+        self.recovering_uhbr = true;
+        self.recovered_refresh = None;
+        Err(Error::LinkFailed)
+    }
+
+    fn finish_uhbr_recovery(&mut self, mode: ModeInfo) {
+        self.refresh = refresh(&mode);
+        if self.legacy_clock.is_some_and(|limit| mode.clock <= limit) {
+            self.legacy_mode = Some(mode);
+        }
+        self.recovering_uhbr = false;
+        self.recovered_refresh = Some(self.refresh);
+    }
+
+    /// Reports a physical refresh restored after an UHBR scanout failure, once.
+    pub fn take_recovered_refresh(&mut self) -> Option<u32> {
+        self.recovered_refresh.take()
     }
 
     /// Request the queued frame's flip on the output that paces, if this
@@ -2439,8 +2752,19 @@ impl<D: Drm> Display<D> {
                 }
                 BUSY => {}
                 error => {
-                    self.queued = false;
-                    flushed = Err(Error::Request(error));
+                    let result = if error == IO_ERROR
+                        && pacer == 0
+                        && let Some(limit) = self.legacy_clock
+                        && self.heads[0].mode.clock > limit
+                    {
+                        self.recover_uhbr_flip(limit)
+                    } else {
+                        Err(Error::Request(error))
+                    };
+                    if result.is_err() {
+                        self.queued = false;
+                        flushed = result;
+                    }
                 }
             }
         }
@@ -2473,6 +2797,7 @@ impl<D: Drm> Display<D> {
     }
 
     fn queue(&mut self) -> Result<(), Error> {
+        self.wait_for_first_frame = false;
         self.queued = true;
         self.flush()
     }

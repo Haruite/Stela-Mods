@@ -1,0 +1,560 @@
+Subject: drm/nouveau: use the probed UHBR lane count and trim display tracing
+
+Calculate uncompressed bandwidth with the lane count of the validated
+or attempted link. Keep the optional receiver synchronization check,
+the ACT handshake and display errors. Report the successful mode once
+after its primary window is armed, and drop diagnostic-only register
+and payload-table reads.
+
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+index 999e182..5479650 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/coreca7d.c
+@@ -134,8 +134,6 @@ coreca7d_caps_init(struct nouveau_drm *drm, struct nv50_disp *disp)
+ 			core->multi_tile_heads |= BIT(head);
+ 	}
+ 
+-	drm_info(drm->dev, "CA7D multi-tile resources: tiles %#x, physical windows %#x, paired heads %#x\n",
+-		 tiles, windows, core->multi_tile_heads);
+ 	return 0;
+ }
+ 
+@@ -286,8 +284,6 @@ coreca7d_set_tiles(struct nv50_core *core, struct drm_atomic_commit *state)
+ 		if (extra && extra != core->extra_tile_mask[head]) {
+ 			coreca7d_map_tiles(push, __ffs(extra), 0);
+ 			coreca7d_map_tiles(push, head, BIT(head) | extra);
+-			drm_info(state->dev, "head-%u: CA7D dual-tile scanout mask %#x\n",
+-				 head, (unsigned int)BIT(head) | extra);
+ 		}
+ 	}
+ 	memcpy(core->extra_tile_mask, desired, sizeof(desired));
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/disp.c b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+index b016f62..6ea5d81 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/disp.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/disp.c
+@@ -51,7 +51,6 @@
+ #include <nvif/cl0002.h>
+ #include <nvif/event.h>
+ #include <nvif/if0012.h>
+-#include <nvif/if0013.h>
+ #include <nvif/if0014.h>
+ #include <nvif/timer.h>
+ 
+@@ -1594,11 +1593,7 @@ nv50_sor_atomic_disable(struct drm_encoder *encoder, struct drm_atomic_commit *s
+ 	if (nv_encoder->dcb->type == DCB_OUTPUT_DP) {
+ 		WRITE_ONCE(head->uhbr_active, false);
+ 		WRITE_ONCE(head->uhbr_scanout_failed, false);
+-		if (nouveau_dp_uhbr_prepare_disable(nv_encoder, head->base.index))
+-			drm_info(encoder->dev, "%s: UHBR queuing SOR %d/head %d disable\n",
+-				 nv_encoder->conn->base.name, nv_encoder->outp.or.id,
+-				 head->base.index);
+-		else
++		if (!nouveau_dp_uhbr_prepare_disable(nv_encoder, head->base.index))
+ 			nouveau_dp_power_down(nv_encoder);
+ 	}
+ 
+@@ -2176,27 +2171,9 @@ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock,
+ 
+ 	ret = core->func->ntfy_wait_done(disp->sync, NV50_DISP_CORE_NTFY,
+ 					disp->core->chan.base.device);
+-	if (ret) {
+-		struct drm_plane_state *plane_state;
+-		struct drm_plane *plane;
+-
+-		NV_ERROR(drm, "core notifier timeout while %s: %d, status %#x, interlock %#x/%#x/%#x/%#x\n",
+-			 phase, ret, nouveau_bo_rd32(disp->sync, NV50_DISP_CORE_NTFY / 4),
+-			 interlock[NV50_DISP_INTERLOCK_CORE], interlock[NV50_DISP_INTERLOCK_BASE],
+-			 interlock[NV50_DISP_INTERLOCK_OVLY], interlock[NV50_DISP_INTERLOCK_WNDW]);
+-		NV_ERROR(drm, "core DMA GET/PUT %#x/%#x\n",
+-			 NVIF_RV32(&core->chan.base.user, NV507C, GET, PTR), core->chan.put);
+-
+-		for_each_new_plane_in_state(state, plane, plane_state, i) {
+-			struct nv50_wndw *wndw = nv50_wndw(plane);
+-
+-			if (wndw->interlock.type == NV50_DISP_INTERLOCK_WNDW &&
+-			    (interlock[NV50_DISP_INTERLOCK_WNDW] & wndw->interlock.data))
+-				NV_ERROR(drm, "%s DMA GET/PUT %#x/%#x\n", plane->name,
+-					 NVIF_RV32(&wndw->wndw.base.user, NV507C, GET, PTR),
+-					 wndw->wndw.put);
+-		}
+-	}
++	if (ret)
++		NV_ERROR(drm, "core notifier timeout while %s: %d, status %#x\n",
++			 phase, ret, nouveau_bo_rd32(disp->sync, NV50_DISP_CORE_NTFY / 4));
+ 
+ 	for_each_new_mst_mgr_in_state(state, mgr, mst_state, i) {
+ 		mstm = nv50_mstm(mgr);
+@@ -2220,11 +2197,12 @@ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock,
+ 											&conn->base);
+ 					link_ok = !conn_state ||
+ 						  READ_ONCE(conn_state->link_status) == DRM_LINK_STATUS_GOOD;
+-					if (link_ok && !output_ret)
+-						output_ret = nouveau_dp_uhbr_finish(nv_encoder, 0);
+-					if (output_ret) {
++					if (output_ret)
+ 						drm_err(state->dev, "%s: DP display update failed: %d\n",
+ 							conn->base.name, output_ret);
++					else if (link_ok)
++						output_ret = nouveau_dp_uhbr_finish(nv_encoder);
++					if (output_ret) {
+ 						nv50_sor_dp_link_status(state, conn, DRM_LINK_STATUS_BAD);
+ 						link_ok = false;
+ 					}
+@@ -2239,16 +2217,9 @@ nv50_disp_atomic_commit_core(struct drm_atomic_commit *state, u32 *interlock,
+ 					bool uhbr = nv_encoder->dcb->type == DCB_OUTPUT_DP &&
+ 						    nouveau_dp_uhbr_complete_disable(nv_encoder);
+ 
+-					if (uhbr)
+-						drm_info(state->dev, "%s: UHBR releasing the output\n",
+-							 nv_encoder->conn->base.name);
+ 					nvif_outp_release(&nv_encoder->outp);
+-					if (uhbr) {
+-						drm_info(state->dev, "%s: UHBR output release returned\n",
+-							 nv_encoder->conn->base.name);
+-						if (!outp->set.mask)
+-							nouveau_dp_power_down(nv_encoder);
+-					}
++					if (uhbr && !outp->set.mask)
++						nouveau_dp_power_down(nv_encoder);
+ 					outp->disabled = false;
+ 				}
+ 			}
+@@ -2260,38 +2231,12 @@ static void
+ nv50_disp_log_wndw_timeout(struct nv50_wndw *wndw, struct nv50_wndw_atom *asyw, int error)
+ {
+ 	struct drm_plane *plane = &wndw->plane;
+-	struct drm_crtc *crtc = asyw->state.crtc;
+ 	struct nouveau_drm *drm = nouveau_drm(plane->dev);
+ 	struct nv50_disp *disp = nv50_disp(plane->dev);
+-	struct nvif_head_scanoutpos_v0 first = {}, second = {};
+-	struct nvif_object *head;
+-	int ret;
+-
+-	NV_ERROR(drm, "%s: notifier timeout %d, status %#x\n", plane->name, error,
+-		 nouveau_bo_rd32(disp->sync, asyw->ntfy.offset / 4));
+-	if (asyw->image.reuse_layout)
+-		NV_ERROR(drm, "%s: UHBR address-only flip stalled\n", plane->name);
+-
+-	if (!crtc || crtc->primary != plane || wndw->interlock.type != NV50_DISP_INTERLOCK_WNDW)
+-		return;
+-
+-	NV_ERROR(drm, "%s DMA GET/PUT %#x/%#x\n", plane->name,
+-		 NVIF_RV32(&wndw->wndw.base.user, NV507C, GET, PTR), wndw->wndw.put);
+ 
+-	head = &nouveau_crtc(crtc)->head.object;
+-	ret = nvif_mthd(head, NVIF_HEAD_V0_SCANOUTPOS, &first, sizeof(first));
+-	if (!ret) {
+-		usleep_range(1000, 2000);
+-		ret = nvif_mthd(head, NVIF_HEAD_V0_SCANOUTPOS, &second, sizeof(second));
+-	}
+-	if (ret) {
+-		NV_ERROR(drm, "%s: scanout position unavailable: %d\n", crtc->name, ret);
+-		return;
+-	}
+-
+-	NV_ERROR(drm, "%s: scanout positions %u,%u -> %u,%u (total %ux%u)\n",
+-		 crtc->name, first.hline, first.vline, second.hline, second.vline,
+-		 second.htotal, second.vtotal);
++	NV_ERROR(drm, "%s: notifier timeout %d, status %#x%s\n", plane->name, error,
++		 nouveau_bo_rd32(disp->sync, asyw->ntfy.offset / 4),
++		 asyw->image.reuse_layout ? " (address-only flip)" : "");
+ }
+ 
+ static void
+@@ -2337,7 +2282,7 @@ nv50_disp_window_failed(struct drm_atomic_commit *state, struct drm_plane_state
+ }
+ 
+ static void
+-nv50_disp_check_uhbr_stream(struct drm_atomic_commit *state, struct drm_crtc *crtc)
++nv50_disp_check_uhbr_stream(struct drm_atomic_commit *state, const struct drm_crtc_state *crtc_state)
+ {
+ 	struct drm_connector_state *conn_state;
+ 	struct drm_connector *connector;
+@@ -2347,7 +2292,7 @@ nv50_disp_check_uhbr_stream(struct drm_atomic_commit *state, struct drm_crtc *cr
+ 		struct drm_encoder *encoder = conn_state->best_encoder;
+ 		struct nouveau_encoder *outp;
+ 
+-		if (conn_state->crtc != crtc || !encoder ||
++		if (conn_state->crtc != crtc_state->crtc || !encoder ||
+ 		    encoder->encoder_type == DRM_MODE_ENCODER_DPMST ||
+ 		    READ_ONCE(conn_state->link_status) != DRM_LINK_STATUS_GOOD)
+ 			continue;
+@@ -2356,11 +2301,8 @@ nv50_disp_check_uhbr_stream(struct drm_atomic_commit *state, struct drm_crtc *cr
+ 		if (!outp->dcb || outp->dcb->type != DCB_OUTPUT_DP)
+ 			continue;
+ 
+-		if (nouveau_dp_uhbr_check_stream(outp)) {
+-			drm_err(state->dev, "%s: UHBR receiver did not regenerate the video stream\n",
+-				connector->name);
++		if (nouveau_dp_uhbr_check_stream(outp, &crtc_state->adjusted_mode))
+ 			nv50_sor_dp_link_status(state, outp->conn, DRM_LINK_STATUS_BAD);
+-		}
+ 	}
+ }
+ 
+@@ -2494,8 +2436,9 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 				 * the same window that stopped acknowledging flips.
+ 				 */
+ 				interlock[NV50_DISP_INTERLOCK_WNDW] &= ~wndw->interlock.data;
+-				drm_info(dev, "%s: detaching UHBR without the stalled primary interlock (%d)\n",
+-					 old_crtc->name, ret);
++				if (ret)
++					drm_err(dev, "%s: failed to detach the stalled UHBR window: %d\n",
++						old_crtc->name, ret);
+ 			}
+ 		}
+ 	}
+@@ -2687,11 +2630,8 @@ nv50_disp_atomic_commit_tail(struct drm_atomic_commit *state)
+ 
+ 			crtc_state = drm_atomic_get_new_crtc_state(state, primary_crtc);
+ 			if (crtc_state && drm_atomic_crtc_needs_modeset(crtc_state) &&
+-			    READ_ONCE(nv50_head(primary_crtc)->uhbr_active)) {
+-				drm_info(dev, "%s: UHBR primary window armed at %d kHz\n",
+-					 primary_crtc->name, crtc_state->adjusted_mode.clock);
+-				nv50_disp_check_uhbr_stream(state, primary_crtc);
+-			}
++			    READ_ONCE(nv50_head(primary_crtc)->uhbr_active))
++				nv50_disp_check_uhbr_stream(state, crtc_state);
+ 		}
+ 	}
+ 
+diff --git a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+index 7149521..f04529e 100644
+--- a/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
++++ b/drivers/gpu/drm/nouveau/dispnv50/headca7d.c
+@@ -342,10 +342,6 @@ headca7d_view(struct nv50_head *head, struct nv50_head_atom *asyh)
+ 		PUSH_MTHD(push, NVCA7D, WINDOW_SET_WINDOW_USAGE_BOUNDS(window),
+ 			  coreca7d_wndw_usage(fetch_width));
+ 
+-	if (READ_ONCE(head->uhbr_active))
+-		drm_info(asyh->state.crtc->dev,
+-			 "%s: UHBR window fetch bound %u pixels for %u-pixel viewport\n",
+-			 asyh->state.crtc->name, fetch_width, asyh->view.iW);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/nouveau/nouveau_dp.c b/drivers/gpu/drm/nouveau/nouveau_dp.c
+index 49cf0f1..936e636 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_dp.c
++++ b/drivers/gpu/drm/nouveau/nouveau_dp.c
+@@ -66,10 +66,12 @@ static u8
+ nouveau_dp_probe_uhbr(struct nouveau_encoder *outp, struct drm_dp_aux *aux)
+ {
+ 	const u8 *dpcd = outp->dp.dpcd;
++	u8 lanes = outp->dp.link_nr;
+ 	u8 rates;
+ 
+ 	/* This path uses one payload on a direct 128b/132b link. */
+-	if (!outp->outp.info.dp.uhbr || !drm_dp_128b132b_supported(dpcd) ||
++	if ((lanes != 1 && lanes != 2 && lanes != 4) ||
++	    !outp->outp.info.dp.uhbr || !drm_dp_128b132b_supported(dpcd) ||
+ 	    drm_dp_is_branch(dpcd))
+ 		return 0;
+ 
+@@ -88,7 +90,6 @@ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 	struct nv50_mstm *mstm = NULL;
+ 	enum drm_connector_status status = connector_status_disconnected;
+ 	bool direct = true;
+-	u8 previous_uhbr = outp->dp.uhbr;
+ 	int ret;
+ 	u8 *dpcd = outp->dp.dpcd;
+ 
+@@ -222,10 +223,6 @@ nouveau_dp_probe_dpcd(struct nouveau_connector *nv_connector,
+ 	    (!mstm || !mstm->can_mst))
+ 		outp->dp.uhbr = nouveau_dp_probe_uhbr(outp, aux);
+ 
+-	if (outp->dp.uhbr != previous_uhbr)
+-		drm_info(connector->dev, "%s: DP UHBR rates source %#x, usable %#x\n",
+-			 connector->name, outp->outp.info.dp.uhbr, outp->dp.uhbr);
+-
+ 	status = connector_status_connected;
+ out:
+ 	if (status != connector_status_connected) {
+@@ -508,9 +505,9 @@ static const struct {
+ #define NOUVEAU_DP_UHBR_SYMBOL_BITS (4 * 32)
+ 
+ static u32
+-nouveau_dp_uhbr_pbn(const struct drm_display_mode *mode, u8 bpc)
++nouveau_dp_uhbr_pbn(const struct drm_display_mode *mode, u8 bpc, u8 lanes)
+ {
+-	u32 overhead = drm_dp_bw_overhead(4, mode->hdisplay, 0, bpc * 3 * 16,
++	u32 overhead = drm_dp_bw_overhead(lanes, mode->hdisplay, 0, bpc * 3 * 16,
+ 					 DRM_DP_BW_OVERHEAD_UHBR |
+ 					 DRM_DP_BW_OVERHEAD_SSC_REF_CLK);
+ 
+@@ -556,17 +553,18 @@ nouveau_dp_uhbr_mode(struct nouveau_encoder *outp, const struct drm_display_mode
+ bool
+ nouveau_dp_uhbr_fits(struct nouveau_encoder *outp, const struct drm_display_mode *mode, u8 bpc)
+ {
++	u8 lanes = outp->dp.link_nr;
+ 	u32 pbn;
+ 
+ 	if (!nouveau_dp_uhbr_mode(outp, mode, bpc))
+ 		return false;
+-	pbn = nouveau_dp_uhbr_pbn(mode, bpc);
++	pbn = nouveau_dp_uhbr_pbn(mode, bpc, lanes);
+ 
+ 	for (int i = 0; i < ARRAY_SIZE(nouveau_dp_uhbr_rates); i++) {
+ 		u32 rate = nouveau_dp_uhbr_rates[i].rate;
+ 
+ 		if ((outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) &&
+-		    nouveau_dp_uhbr_payload_slots(pbn, rate, outp->dp.link_nr).count)
++		    nouveau_dp_uhbr_payload_slots(pbn, rate, lanes).count)
+ 			return true;
+ 	}
+ 	return false;
+@@ -575,7 +573,6 @@ nouveau_dp_uhbr_fits(struct nouveau_encoder *outp, const struct drm_display_mode
+ static int
+ nouveau_dp_uhbr_uncompressed(struct nouveau_encoder *outp)
+ {
+-	struct drm_connector *connector = &outp->conn->base;
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+ 	u8 caps, dsc;
+ 	int ret;
+@@ -588,8 +585,6 @@ nouveau_dp_uhbr_uncompressed(struct nouveau_encoder *outp)
+ 	if (ret)
+ 		return ret;
+ 
+-	drm_info(connector->dev, "%s: UHBR sink DSC enable state %#x for uncompressed SST\n",
+-		 connector->name, dsc);
+ 	if (!(dsc & DP_DECOMPRESSION_EN))
+ 		return 0;
+ 
+@@ -600,20 +595,14 @@ static int
+ nouveau_dp_uhbr_payload(struct nouveau_encoder *outp, int head, u32 pbn,
+ 		       struct nouveau_dp_uhbr_slots payload, u32 hblanksym)
+ {
+-	struct drm_connector *connector = &outp->conn->base;
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+ 	int ret;
+ 
+-	drm_info(connector->dev,
+-		 "%s: UHBR head %d configuring %u/64 source slots, PBN %u aligned %u hblank %u\n",
+-		 connector->name, head, payload.count, pbn, payload.aligned_pbn, hblanksym);
+ 	ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, payload.count, pbn,
+ 				   payload.aligned_pbn, hblanksym);
+ 	if (ret)
+ 		return ret;
+ 
+-	drm_info(connector->dev, "%s: UHBR source payload configured, allocating receiver slots\n",
+-		 connector->name);
+ 	/* The payload write clears the receiver's earlier ACT status. */
+ 	ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, payload.count);
+ 	if (ret) {
+@@ -623,8 +612,6 @@ nouveau_dp_uhbr_payload(struct nouveau_encoder *outp, int head, u32 pbn,
+ 	}
+ 
+ 	outp->dp.lt.uhbr_slots = payload.count;
+-	drm_info(connector->dev, "%s: UHBR receiver slots prepared for SOR attach\n",
+-		 connector->name);
+ 	return 0;
+ }
+ 
+@@ -633,13 +620,12 @@ nouveau_dp_uhbr_enable(struct nouveau_encoder *outp, int head,
+ 		       const struct drm_display_mode *mode, u8 bpc)
+ {
+ 	struct drm_connector *connector = &outp->conn->base;
+-	u32 pbn, hblanksym;
++	u32 hblanksym;
+ 	int ret = -ENOSPC;
+ 
+ 	if (!nouveau_dp_uhbr_mode(outp, mode, bpc))
+ 		return -EINVAL;
+ 
+-	pbn = nouveau_dp_uhbr_pbn(mode, bpc);
+ 	/* Leave out the two blanking delimiters. */
+ 	hblanksym = (mode->htotal - mode->hdisplay) * bpc * 3 /
+ 		    NOUVEAU_DP_UHBR_SYMBOL_BITS - 2;
+@@ -649,6 +635,8 @@ nouveau_dp_uhbr_enable(struct nouveau_encoder *outp, int head,
+ 	nouveau_dp_set_power(&outp->conn->aux, DP_SET_POWER_D0);
+ 
+ 	for (int lanes = outp->dp.link_nr; lanes; lanes >>= 1) {
++		u32 pbn = nouveau_dp_uhbr_pbn(mode, bpc, lanes);
++
+ 		for (int i = 0; i < ARRAY_SIZE(nouveau_dp_uhbr_rates); i++) {
+ 			u32 rate = nouveau_dp_uhbr_rates[i].rate;
+ 			struct nouveau_dp_uhbr_slots payload = nouveau_dp_uhbr_payload_slots(pbn, rate, lanes);
+@@ -656,10 +644,6 @@ nouveau_dp_uhbr_enable(struct nouveau_encoder *outp, int head,
+ 			if (!(outp->dp.uhbr & nouveau_dp_uhbr_rates[i].mask) || !payload.count)
+ 				continue;
+ 
+-			drm_info(connector->dev,
+-				 "%s: UHBR training %d x %u Mb/s for %u kHz, %u bpc (total %ux%u)\n",
+-				 connector->name, lanes, rate / 100, mode->clock, bpc,
+-				 mode->htotal, mode->vtotal);
+ 			outp->dp.lt.nr = lanes;
+ 			outp->dp.lt.bw = rate;
+ 			outp->dp.lt.mst = false;
+@@ -673,19 +657,18 @@ nouveau_dp_uhbr_enable(struct nouveau_encoder *outp, int head,
+ 			}
+ 			if (!ret)
+ 				goto done;
+-
+-			drm_info(connector->dev, "%s: DP UHBR %d x %u Mb/s refused: %d\n",
+-				 connector->name, lanes, rate / 100, ret);
+ 		}
+ 	}
+ 	outp->dp.lt.nr = 0;
++	drm_err(connector->dev, "%s: UHBR could not enable %ux%u at %d kHz: %d\n",
++		connector->name, mode->hdisplay, mode->vdisplay, mode->clock, ret);
+ done:
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ 	return ret;
+ }
+ 
+ int
+-nouveau_dp_uhbr_finish(struct nouveau_encoder *outp, int core_ret)
++nouveau_dp_uhbr_finish(struct nouveau_encoder *outp)
+ {
+ 	struct drm_connector *connector = &outp->conn->base;
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+@@ -695,19 +678,10 @@ nouveau_dp_uhbr_finish(struct nouveau_encoder *outp, int core_ret)
+ 	if (!outp->dp.lt.nr || !drm_dp_is_uhbr_rate(outp->dp.lt.bw))
+ 		goto unlock;
+ 
+-	ret = core_ret;
+-	if (ret)
+-		goto unlock;
+-
+-	drm_info(connector->dev, "%s: sending UHBR allocation ACT after SOR attach\n",
+-		 connector->name);
+ 	ret = nvif_outp_dp_send_act(&outp->outp);
+ 	if (!ret)
+ 		ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+-	if (!ret)
+-		drm_info(connector->dev, "%s: DP 128b/132b active, %d x %u Mb/s\n",
+-			 connector->name, outp->dp.lt.nr, outp->dp.lt.bw / 100);
+-	else
++	if (ret)
+ 		drm_err(connector->dev, "%s: UHBR allocation ACT failed: %d\n",
+ 			connector->name, ret);
+ 
+@@ -717,49 +691,39 @@ unlock:
+ }
+ 
+ int
+-nouveau_dp_uhbr_check_stream(struct nouveau_encoder *outp)
++nouveau_dp_uhbr_check_stream(struct nouveau_encoder *outp, const struct drm_display_mode *mode)
+ {
+ 	struct drm_connector *connector = &outp->conn->base;
+ 	struct drm_dp_aux *aux = &outp->conn->aux;
+-	u8 sink = 0, table[2] = {}, last = 0;
+-	unsigned int slots, first = 0;
+ 	bool supported;
+-	int ret = 0, sink_ret, table_ret, last_ret = 0;
++	int ret = 0;
+ 
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+-	slots = outp->dp.lt.uhbr_slots;
+-	if (!slots || !outp->dp.lt.nr || !drm_dp_is_uhbr_rate(outp->dp.lt.bw))
++	if (!outp->dp.lt.uhbr_slots || !outp->dp.lt.nr ||
++	    !drm_dp_is_uhbr_rate(outp->dp.lt.bw))
+ 		goto unlock;
+ 
+ 	supported = outp->dp.dpcd[DP_MAX_DOWNSPREAD] & DP_STREAM_REGENERATION_STATUS_CAP;
+ 	if (supported) {
++		int sink_ret;
++		u8 sink;
++
+ 		ret = read_poll_timeout(drm_dp_dpcd_read_byte, sink_ret,
+ 					!sink_ret && (sink & DP_STREAM_REGENERATION_STATUS),
+ 					10000, 400000, false, aux, DP_SINK_STATUS, &sink);
+-		if (ret && sink_ret)
+-			ret = sink_ret;
+-	} else {
+-		sink_ret = drm_dp_dpcd_read_byte(aux, DP_SINK_STATUS, &sink);
+-	}
+-
+-	/* Slot zero is split across the table status and slot-one registers. */
+-	table_ret = drm_dp_dpcd_read_data(aux, DP_PAYLOAD_TABLE_UPDATE_STATUS,
+-					 table, sizeof(table));
+-	if (!table_ret) {
+-		first = (table[0] >> 2) | ((table[1] & BIT(7)) >> 1);
+-		if (slots > 1)
+-			last_ret = drm_dp_dpcd_read_byte(aux, DP_VC_PAYLOAD_ID_SLOT_1 + slots - 2,
+-							&last);
+-		else
+-			last = first;
++		if (ret) {
++			ret = sink_ret ?: ret;
++			drm_err(connector->dev, "%s: UHBR receiver did not regenerate the video stream: %d\n",
++				connector->name, ret);
++			goto unlock;
++		}
+ 	}
+ 
+ 	drm_info(connector->dev,
+-		 "%s: UHBR receiver video status %#x (regeneration cap %d, AUX %d, result %d), "
+-		 "ACT %#x, %u slots, first VCPI %u, last VCPI %u (table AUX %d/%d)\n",
+-		 connector->name, sink, supported, sink_ret, ret,
+-		 table[0] & (DP_PAYLOAD_TABLE_UPDATED | DP_PAYLOAD_ACT_HANDLED),
+-		 slots, first, last & GENMASK(6, 0), table_ret, last_ret);
++		 "%s: DP 128b/132b active, %u x %u Mb/s, %ux%u at %d kHz (total %ux%u), %s\n",
++		 connector->name, outp->dp.lt.nr, outp->dp.lt.bw / 100,
++		 mode->hdisplay, mode->vdisplay, mode->clock, mode->htotal, mode->vtotal,
++		 supported ? "receiver synchronized" : "receiver sync status unavailable");
+ 
+ unlock:
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+@@ -780,18 +744,12 @@ nouveau_dp_uhbr_prepare_disable(struct nouveau_encoder *outp, int head)
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+ 	active = outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw);
+ 	if (active) {
+-		const char *name = outp->conn->base.name;
+-
+-		drm_info(aux->drm_dev, "%s: UHBR head %d clearing source timeslots\n",
+-			 name, head);
+ 		ret = nvif_outp_dp_uhbr_sst(&outp->outp, head, 0, 0, 0, 0);
+-		if (!ret) {
+-			drm_info(aux->drm_dev, "%s: UHBR clearing receiver VCPI %u\n",
+-				 name, NOUVEAU_DP_UHBR_VCPI);
++		if (!ret)
+ 			ret = drm_dp_dpcd_write_payload(aux, NOUVEAU_DP_UHBR_VCPI, 0, 0);
+-		}
+-		drm_info(aux->drm_dev, "%s: UHBR payload deallocation prepared: %d\n",
+-			 name, ret);
++		if (ret)
++			drm_warn(aux->drm_dev, "%s: UHBR payload deallocation failed: %d\n",
++				 outp->conn->base.name, ret);
+ 	}
+ 	mutex_unlock(&outp->dp.hpd_irq_lock);
+ 	return active;
+@@ -807,20 +765,12 @@ nouveau_dp_uhbr_complete_disable(struct nouveau_encoder *outp)
+ 	mutex_lock(&outp->dp.hpd_irq_lock);
+ 	active = outp->dp.lt.nr && drm_dp_is_uhbr_rate(outp->dp.lt.bw);
+ 	if (active) {
+-		const char *name = outp->conn->base.name;
+-
+-		drm_info(aux->drm_dev, "%s: UHBR sending deallocation ACT\n", name);
+ 		ret = nvif_outp_dp_send_act(&outp->outp);
+-		if (!ret) {
+-			drm_info(aux->drm_dev, "%s: UHBR waiting for receiver to acknowledge ACT\n",
+-				 name);
++		if (!ret)
+ 			ret = drm_dp_dpcd_poll_act_handled(aux, 80);
+-		}
+ 		if (ret)
+-			drm_info(aux->drm_dev, "%s: UHBR deallocation ACT failed: %d\n",
+-				 name, ret);
+-		else
+-			drm_info(aux->drm_dev, "%s: UHBR deallocation ACT acknowledged\n", name);
++			drm_warn(aux->drm_dev, "%s: UHBR deallocation ACT failed: %d\n",
++				 outp->conn->base.name, ret);
+ 		outp->dp.lt.nr = 0;
+ 		outp->dp.lt.uhbr_slots = 0;
+ 	}
+diff --git a/drivers/gpu/drm/nouveau/nouveau_encoder.h b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+index 56c33ec..563aa19 100644
+--- a/drivers/gpu/drm/nouveau/nouveau_encoder.h
++++ b/drivers/gpu/drm/nouveau/nouveau_encoder.h
+@@ -163,8 +163,8 @@ u32 nouveau_dp_legacy_clock_limit(const struct nouveau_encoder *);
+ bool nouveau_dp_uhbr_fits(struct nouveau_encoder *, const struct drm_display_mode *, u8 bpc);
+ int nouveau_dp_uhbr_enable(struct nouveau_encoder *, int head,
+ 			  const struct drm_display_mode *, u8 bpc);
+-int nouveau_dp_uhbr_finish(struct nouveau_encoder *, int core_ret);
+-int nouveau_dp_uhbr_check_stream(struct nouveau_encoder *);
++int nouveau_dp_uhbr_finish(struct nouveau_encoder *);
++int nouveau_dp_uhbr_check_stream(struct nouveau_encoder *, const struct drm_display_mode *);
+ bool nouveau_dp_uhbr_prepare_disable(struct nouveau_encoder *, int head);
+ bool nouveau_dp_uhbr_complete_disable(struct nouveau_encoder *);
+ void nouveau_dp_power_down(struct nouveau_encoder *);
