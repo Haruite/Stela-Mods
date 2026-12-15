@@ -120,6 +120,35 @@ fn devices_without_unified_image_layouts_are_served() {
     device_on(backend);
 }
 
+#[test]
+fn a_stalled_completion_probe_keeps_work_alive_until_a_fence_signals() {
+    let mut device = device();
+    let timeline = device.timeline;
+    let first = submit(&mut device);
+    complete(&mut device, first);
+    let second = submit(&mut device);
+    device.backend().queried.clear();
+    device.backend().semaphore_error = Some(Error::Unsupported("withdrawn counter query"));
+    assert_eq!(device.poll_reached(first), Ok(first));
+    assert!(!device.serial_complete(second));
+    assert!(!device.is_lost());
+    assert_eq!(device.backend().waits, [(timeline, second, 0)]);
+    device.backend().complete(timeline, second);
+    assert_eq!(device.poll_reached(first), Ok(second));
+    assert!(device.serial_complete(second));
+    assert!(device.backend().queried.is_empty());
+    assert!(device.backend().passed.contains(&(timeline, second)));
+}
+
+#[test]
+fn a_stalled_completion_probe_still_detects_device_loss() {
+    let mut device = device();
+    submit(&mut device);
+    device.backend().wait_error = Some(Error::DeviceLost);
+    assert_eq!(device.poll_reached(0), Err(Error::DeviceLost));
+    assert!(device.is_lost());
+}
+
 /// A guest can poll from the marker without a driver query. The marked
 /// submission remains in flight until a later marker or its timeline signal.
 #[test]
@@ -463,6 +492,57 @@ fn destroyed_private_textures_serve_equal_descriptors_once_their_work_completes(
     let other = texture(PixelFormat::Rgba8Unorm, TextureUsage::SHADER_READ);
     device.new_texture(&other).unwrap();
     assert_eq!(device.recycled().hits, 1);
+}
+
+#[test]
+fn eviction_waits_for_another_connections_implicit_image_clear() {
+    let mut device = device();
+    let descriptor = texture(PixelFormat::Rgba16Float, TextureUsage::RENDER_TARGET);
+    let texture = device.new_texture(&descriptor).unwrap();
+    release_as(&mut device, 1, 0, |device| device.destroy_texture(texture)).unwrap();
+    // A commit held for an event consumes no pending initializations.
+    let (_, held) = hold_for_event(&mut device, 3);
+    // This command buffer has no explicit reference to the recycled image.
+    let commands = device.new_command_buffer();
+    let clear = device.commit_for(2, commands).unwrap();
+    assert!(device.work_in_flight().contains("initializing resources"));
+    device.trim_recycled(0, 0).unwrap();
+    assert_eq!(destroyed_images(&mut device), 0);
+    assert!(
+        !device
+            .backend()
+            .destroyed
+            .iter()
+            .any(|o| matches!(o, Object::Memory(_)))
+    );
+    // Newer submissions must not keep extending the old clear's lifetime.
+    device.new_texture(&descriptor).unwrap();
+    let later = submit(&mut device);
+    complete(&mut device, clear);
+    assert_eq!(destroyed_images(&mut device), 1);
+    assert!(!device.serial_complete(held));
+    assert!(!device.serial_complete(later));
+}
+
+#[test]
+fn a_recycled_image_is_not_reused_while_its_clear_runs() {
+    let mut device = device();
+    let descriptor = texture(PixelFormat::Rgba16Float, TextureUsage::RENDER_TARGET);
+    let first = device.new_texture(&descriptor).unwrap();
+    let resource = device.texture_resource_id(first).unwrap();
+    device.destroy_texture(first).unwrap();
+    let clear = submit(&mut device);
+    let other = device.new_texture(&descriptor).unwrap();
+    assert_ne!(device.texture_resource_id(other).unwrap(), resource);
+    complete(&mut device, clear);
+    let reused = device.new_texture(&descriptor).unwrap();
+    assert_eq!(device.texture_resource_id(reused).unwrap(), resource);
+    device.destroy_texture(reused).unwrap();
+    let again = submit(&mut device);
+    device.trim_recycled(0, 0).unwrap();
+    assert_eq!(destroyed_images(&mut device), 0);
+    complete(&mut device, again);
+    assert_eq!(destroyed_images(&mut device), 1);
 }
 
 #[test]

@@ -148,6 +148,9 @@ pub(crate) struct MockBackend {
     /// What each idle step answers, in order; idle once used up.
     pub(crate) idle_steps: alloc::collections::VecDeque<crate::metal::vulkan::backend::IdleStep>,
     pub(crate) semaphore_error: Option<Error>,
+    pub(crate) wait_error: Option<Error>,
+    pub(crate) waits: Vec<(Semaphore, u64, u64)>,
+    pending_initialization: bool,
     /// Timeline values the device told the backend passed without a query,
     /// in order.
     pub(crate) passed: Vec<(Semaphore, u64)>,
@@ -423,12 +426,14 @@ impl Backend for MockBackend {
         }
         let requirements = self.image_requirements(info)?;
         let memory = self.allocate_memory(requirements.size, request, u32::MAX)?;
+        self.pending_initialization = true;
         Ok((Image(self.id()), memory, requirements.size))
     }
     fn create_placed_image(&mut self, _: &ImageInfo, _: Memory, _: u64) -> Result<Image> {
         Ok(Image(self.id()))
     }
     fn clear_reused_image(&mut self, image: Image, _: &ImageInfo) {
+        self.pending_initialization = true;
         self.cleared.push(image);
     }
     /// RGBA8's standard block at the image's sample count, with each
@@ -711,10 +716,18 @@ impl Backend for MockBackend {
         self.semaphores.insert(semaphore.0, value);
         Ok(())
     }
-    fn wait_semaphore(&mut self, semaphore: Semaphore, value: u64, _: u64) -> Result<bool> {
+    fn wait_semaphore(&mut self, semaphore: Semaphore, value: u64, timeout: u64) -> Result<bool> {
+        self.waits.push((semaphore, value, timeout));
+        if let Some(error) = self.wait_error.take() {
+            return Err(error);
+        }
         Ok(self.semaphores[&semaphore.0] >= value)
     }
+    fn has_pending_initialization(&self) -> bool {
+        self.pending_initialization
+    }
     fn submit(&mut self, segments: &[Segment]) -> Result<()> {
+        self.pending_initialization = false;
         for segment in segments {
             for &(semaphore, value) in &segment.waits {
                 let reached = self.semaphores.get(&semaphore.0).copied().unwrap_or(0);

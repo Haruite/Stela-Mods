@@ -65,7 +65,7 @@ struct Held {
     shader: CompiledShader,
     bytes: usize,
     lent: u32,
-    /// Lent or adopted this call: kept until [`NirCache::unpin`].
+    /// Lent this turn, or newly admitted to the ordinary cache.
     pinned: bool,
     used: u64,
 }
@@ -73,8 +73,13 @@ struct Held {
 /// Compiled NIR by key, within a byte budget.
 pub(super) struct NirCache {
     budget: usize,
-    bytes: usize,
+    cached_bytes: usize,
     held: BTreeMap<[u8; 32], Held>,
+    /// Large jobs are waiting for their caller, outside the ordinary LRU.
+    /// Keep at most one batch if callers leave before collecting them.
+    waiting: Vec<[u8; 32]>,
+    pub(super) large_jobs: u64,
+    pub(super) large_consumed: u64,
     /// The key of each held shader, by its code.
     codes: BTreeMap<u64, [u8; 32]>,
     /// Evicted shaders still lent, by code: count of lenders.
@@ -100,8 +105,11 @@ impl NirCache {
     pub(super) fn new(budget: usize) -> Self {
         Self {
             budget,
-            bytes: 0,
+            cached_bytes: 0,
             held: BTreeMap::new(),
+            waiting: Vec::new(),
+            large_jobs: 0,
+            large_consumed: 0,
             codes: BTreeMap::new(),
             evicted: BTreeMap::new(),
             doomed: Vec::new(),
@@ -126,10 +134,9 @@ impl NirCache {
         Some(held.shader.clone())
     }
 
-    /// Keeps `shader`, `bytes` of NIR, under `key`; lent once when `lent`.
-    /// Shaders over a quarter of the budget are not kept, and an equal key
-    /// already held keeps its own: `shader` is then the caller's to release
-    /// (`Returned::Release`) unless lent.
+    /// The caller of an inline compilation already has its shader. A job's
+    /// caller must find it here on retry, even if it is too large to cache.
+    /// A duplicate always leaves the original shader and its loans intact.
     pub(super) fn insert(
         &mut self,
         key: [u8; 32],
@@ -137,12 +144,23 @@ impl NirCache {
         bytes: usize,
         lent: bool,
     ) -> Returned {
-        if self.held.contains_key(&key) || bytes > self.budget / 4 {
+        let large = bytes > self.budget / 4;
+        if self.held.contains_key(&key) || (large && lent) {
             return Returned::Release;
         }
-        self.evict(bytes);
+        if large {
+            if self.waiting.len() == super::LEFT_PER_CALL {
+                let oldest = self.waiting.remove(0);
+                self.remove(&oldest);
+                self.evictions += 1;
+            }
+            self.waiting.push(key);
+            self.large_jobs += 1;
+        } else {
+            self.evict(bytes);
+            self.cached_bytes += bytes;
+        }
         self.clock += 1;
-        self.bytes += bytes;
         self.codes.insert(shader.code.0, key);
         self.held.insert(
             key,
@@ -150,7 +168,9 @@ impl NirCache {
                 shader,
                 bytes,
                 lent: u32::from(lent),
-                pinned: true,
+                // A different call may be the one that collects the job.
+                // Only lend() marks a large result used by this turn.
+                pinned: !large,
                 used: self.clock,
             },
         );
@@ -160,24 +180,28 @@ impl NirCache {
     /// Makes room for `bytes`, oldest unpinned first; what is still lent
     /// waits for its lenders.
     fn evict(&mut self, bytes: usize) {
-        while self.bytes + bytes > self.budget {
-            let Some((&key, _)) = self
+        while self.cached_bytes + bytes > self.budget {
+            let Some((&key, oldest)) = self
                 .held
                 .iter()
-                .filter(|(_, held)| !held.pinned)
+                .filter(|(_, held)| !held.pinned && held.bytes <= self.budget / 4)
                 .min_by_key(|(_, held)| held.used)
             else {
                 break;
             };
-            let held = self.held.remove(&key).expect("the oldest is held");
-            self.codes.remove(&held.shader.code.0);
-            self.bytes -= held.bytes;
+            self.cached_bytes -= oldest.bytes;
+            self.remove(&key);
             self.evictions += 1;
-            if held.lent == 0 {
-                self.doomed.push(held.shader.code);
-            } else {
-                self.evicted.insert(held.shader.code.0, held.lent);
-            }
+        }
+    }
+
+    fn remove(&mut self, key: &[u8; 32]) {
+        let held = self.held.remove(key).expect("a retained shader");
+        self.codes.remove(&held.shader.code.0);
+        if held.lent == 0 {
+            self.doomed.push(held.shader.code);
+        } else {
+            self.evicted.insert(held.shader.code.0, held.lent);
         }
     }
 
@@ -201,8 +225,19 @@ impl NirCache {
         }
     }
 
-    /// Ends a call: what it lent or adopted may be evicted again.
-    pub(super) fn unpin(&mut self) {
+    /// A pipeline job can defer the same call again. Its key includes the
+    /// shader handles, so keep them stable until the call consumes its result.
+    pub(super) fn unpin(&mut self, pending: bool) {
+        if !pending {
+            for i in (0..self.waiting.len()).rev() {
+                let key = self.waiting[i];
+                if self.held[&key].pinned {
+                    self.waiting.remove(i);
+                    self.remove(&key);
+                    self.large_consumed += 1;
+                }
+            }
+        }
         self.held.values_mut().for_each(|held| held.pinned = false);
     }
 
@@ -222,7 +257,8 @@ impl NirCache {
             }
         }
         self.codes.clear();
-        self.bytes = 0;
+        self.waiting.clear();
+        self.cached_bytes = 0;
         codes
     }
 
@@ -231,7 +267,12 @@ impl NirCache {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.bytes
+        self.cached_bytes
+            + self
+                .waiting
+                .iter()
+                .map(|key| self.held[key].bytes)
+                .sum::<usize>()
     }
 }
 
@@ -426,13 +467,13 @@ mod tests {
     fn eviction_waits_for_lenders_and_for_the_call_that_lent() {
         let mut cache = NirCache::new(400);
         cache.insert([1; 32], shader(0x10), 100, true);
-        cache.unpin();
+        cache.unpin(false);
         // Pinned by this call: not evicted, though over budget.
         cache.insert([2; 32], shader(0x20), 100, false);
         cache.insert([3; 32], shader(0x30), 100, false);
         cache.insert([4; 32], shader(0x40), 100, false);
         assert_eq!(cache.entries(), 4);
-        cache.unpin();
+        cache.unpin(false);
         // The oldest, still lent, leaves the cache but not its lender.
         cache.insert([5; 32], shader(0x50), 100, false);
         assert_eq!(cache.entries(), 4);
@@ -440,7 +481,7 @@ mod tests {
         assert_eq!(cache.lend(&[1; 32]), None);
         assert_eq!(cache.release(ShaderCode(0x10)), Returned::Release);
         // The next eviction, of a shader no one holds, frees it.
-        cache.unpin();
+        cache.unpin(false);
         cache.insert([6; 32], shader(0x60), 100, false);
         assert_eq!(cache.take_doomed(), [ShaderCode(0x20)]);
         assert_eq!(cache.bytes(), 400);
@@ -452,11 +493,11 @@ mod tests {
         for key in 1..=4u8 {
             cache.insert([key; 32], shader(u64::from(key) << 4), 100, false);
         }
-        cache.unpin();
+        cache.unpin(false);
         // The first inserted is used again, so the second is the coldest.
         assert!(cache.lend(&[1; 32]).is_some());
         assert_eq!(cache.release(ShaderCode(0x10)), Returned::Kept);
-        cache.unpin();
+        cache.unpin(false);
         cache.insert([5; 32], shader(0x50), 100, false);
         assert_eq!(cache.take_doomed(), [ShaderCode(0x20)]);
         assert!(cache.lend(&[1; 32]).is_some());
@@ -481,6 +522,67 @@ mod tests {
             Returned::Release
         );
         assert_eq!(cache.entries(), 0);
+    }
+
+    #[test]
+    fn a_large_job_survives_other_calls_and_a_deferred_pipeline() {
+        let mut cache = NirCache::new(400);
+        let key = [1; 32];
+        assert_eq!(cache.insert(key, shader(0x10), 500, false), Returned::Kept);
+        cache.unpin(false);
+        // The job must not evict the smaller stages of the same pipeline.
+        for i in 2..=5u8 {
+            cache.insert([i; 32], shader(u64::from(i) << 4), 100, false);
+            cache.unpin(false);
+        }
+        assert_eq!((cache.entries(), cache.bytes()), (5, 900));
+        assert_eq!(cache.lend(&key).unwrap().code, ShaderCode(0x10));
+        assert_eq!(cache.release(ShaderCode(0x10)), Returned::Kept);
+        cache.unpin(true);
+        cache.unpin(false);
+        assert!(cache.take_doomed().is_empty());
+        assert_eq!(cache.lend(&key).unwrap().code, ShaderCode(0x10));
+        assert_eq!(cache.release(ShaderCode(0x10)), Returned::Kept);
+        cache.unpin(false);
+        assert_eq!(cache.take_doomed(), [ShaderCode(0x10)]);
+        assert_eq!((cache.entries(), cache.bytes()), (4, 400));
+    }
+
+    #[test]
+    fn a_duplicate_large_job_cannot_replace_a_lent_shader() {
+        let mut cache = NirCache::new(400);
+        let key = [1; 32];
+        assert_eq!(cache.insert(key, shader(0x10), 101, false), Returned::Kept);
+        let first = cache.lend(&key).unwrap();
+        assert_eq!(
+            cache.insert(key, shader(0x20), 101, false),
+            Returned::Release
+        );
+        let second = cache.lend(&key).unwrap();
+        assert_eq!(first.code, second.code);
+        cache.unpin(false);
+        assert!(cache.take_doomed().is_empty());
+        assert_eq!(cache.release(first.code), Returned::Kept);
+        assert_eq!(cache.release(second.code), Returned::Release);
+        assert_eq!((cache.entries(), cache.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn abandoned_large_jobs_are_bounded_and_released_on_close() {
+        let mut cache = NirCache::new(400);
+        let limit = super::super::LEFT_PER_CALL;
+        for i in 1..=limit + 1 {
+            let key = [i as u8; 32];
+            assert_eq!(
+                cache.insert(key, shader(i as u64), 101, false),
+                Returned::Kept
+            );
+            cache.unpin(false);
+        }
+        assert_eq!(cache.entries(), limit);
+        assert_eq!(cache.take_doomed(), [ShaderCode(1)]);
+        assert_eq!(cache.take_unlent().len(), limit);
+        assert_eq!((cache.entries(), cache.bytes()), (0, 0));
     }
 
     #[test]

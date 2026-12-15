@@ -335,6 +335,39 @@ fn a_deferred_compilation_runs_outside_and_the_call_finds_it() {
     assert!(compiler.report().contains("nir_hits=1"));
 }
 
+/// The hosted service reports 64 KiB per shader. A returning job can be
+/// too large for ordinary admission, even with no cache eviction at all.
+#[test]
+fn an_oversized_deferred_shader_reaches_its_waiting_pipeline() {
+    let (mut compiler, library) = caching();
+    compiler.nir = Some(NirCache::new(192 << 10));
+    let lock = compiler.compile_lock(core::hint::spin_loop);
+    let shape = Specialization::default();
+    compiler.set_deferring(true);
+    assert_eq!(compiler.compile(library, "kernel", &shape), Err(DEFERRED));
+    let job = compiler.take_job().unwrap();
+    compiler.end_call();
+    compiler.adopt_job(job.run(&lock.hold(core::hint::spin_loop)));
+    // An unrelated call can collect the finished jobs before the retry.
+    compiler.end_call();
+    assert!(compiler.report().contains("large_nir=0/1"));
+
+    compiler.set_deferring(true);
+    let shader = compiler.compile(library, "kernel", &shape).unwrap();
+    assert!(compiler.take_job().is_none());
+    compiler.release(shader.code);
+    // Native creation runs outside the turn too and keys on the NIR handle.
+    compiler.finish_turn(true);
+    compiler.set_deferring(true);
+    let replay = compiler.compile(library, "kernel", &shape).unwrap();
+    assert_eq!(shader.code, replay.code);
+    compiler.release(replay.code);
+    compiler.end_call();
+    assert!(compiler.report().contains("large_nir=1/1"));
+    drop(compiler);
+    assert_eq!((calls().1, calls().2), (1, 1));
+}
+
 /// A call that goes on past a deferral, as a commit does, leaves a job for
 /// each compilation it misses, up to the bound, and compiles none in its
 /// turn; its next run finds them and leaves a job for the rest.

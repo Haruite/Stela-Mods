@@ -149,6 +149,9 @@ struct InFlight {
     /// The textures whose uploads or decodes it carries: their destruction
     /// waits for it too ([`super::pins`]).
     carried: Vec<TextureId>,
+    /// Earliest release that can still have an implicit clear or layout
+    /// transition in one of this command buffer's submissions.
+    initializes_from: Option<u64>,
     /// The event values its submitted segments signal, reached once it is
     /// done.
     signals: Vec<(Semaphore, u64)>,
@@ -390,6 +393,9 @@ pub(super) struct Queue {
     late_value: u64,
     /// The newest serial submitted to signal the timeline.
     timeline_serial: u64,
+    /// Commit serial at the last actual backend submission, including a
+    /// partial submission or one released from an earlier event wait.
+    last_submit_at: u64,
     /// The highest value submitted work or the CPU signals on each
     /// semaphore: a wait on no more than it is safe to submit.
     promised: Vec<(Semaphore, u64)>,
@@ -445,11 +451,16 @@ impl Queue {
     /// Whether a command buffer in flight may reach the memory `release`
     /// frees: one that may read it ([`Self::reads`]), or any of any
     /// connection committed through the release that went to the GPU, held
-    /// ones only once submitted ([`super::pins`]).
+    /// ones only once submitted ([`super::pins`]). The backend can also
+    /// initialize a released resource on the next submission, even when
+    /// the command buffer belongs to a different connection.
     pub(super) fn reaches_memory(&self, release: &super::pins::Release) -> bool {
         self.in_flight.iter().any(|flight| {
             release.read_by(flight.key, flight.serial)
                 || (flight.serial <= release.serial && flight.track != Track::Held)
+                || flight
+                    .initializes_from
+                    .is_some_and(|at| at <= release.serial)
         })
     }
 
@@ -1058,6 +1069,7 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             segments: 0,
             carries,
             carried,
+            initializes_from: None,
             signals: Vec::new(),
             named: Vec::new(),
         });
@@ -1644,6 +1656,10 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             }
         }
         self.track(&mut held)?;
+        // The backend drains all pending initializations at the start of
+        // a submission. An image released since the preceding submission
+        // can still be among them. Preserve the earliest such boundary
+        // across splits, even when a later segment has no clears.
         if let Some(flight) = self
             .queue
             .in_flight
@@ -1652,6 +1668,11 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         {
             flight.submits += 1;
             flight.segments += held.segments.len() as u64;
+            if self.backend.has_pending_initialization() {
+                flight
+                    .initializes_from
+                    .get_or_insert(self.queue.last_submit_at);
+            }
         }
         // NVK names a refused segment's failure by the next signal it
         // submits, so a submission must end with one: a refusal then always
@@ -1662,7 +1683,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                 .is_some_and(|segment| !segment.signals.is_empty()),
             "a submission ends with a signal"
         );
-        self.backend.submit(&held.segments)
+        self.backend.submit(&held.segments)?;
+        self.queue.last_submit_at = self.submitted;
+        Ok(())
     }
 
     /// Waits for the held work through `serial` whose arguments are being
@@ -1754,8 +1777,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
             // How long it waited, and whether it read other textures' CPU
             // copies, say whether it ran on memory freed meanwhile.
             work.push_str(&format!(
-                " {:?} {} ticks after commit{};",
+                " {:?} on connection {}, {} ticks after commit{};",
                 in_flight.track,
+                in_flight.key,
                 self.timing.now().wrapping_sub(in_flight.committed),
                 if in_flight.carries {
                     ", carrying CPU-copy uploads or decodes"
@@ -1763,6 +1787,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
                     ""
                 }
             ));
+            if let Some(at) = in_flight.initializes_from {
+                work.push_str(&format!(" initializing resources since serial {at};"));
+            }
             if let Some(widest) = load.widest {
                 work.push_str(&format!(" widest dispatch {widest};"));
             }
@@ -1788,9 +1815,9 @@ impl<B: Backend, C: Compiler> Device<B, C> {
     }
 
     /// [`Self::poll`] with the queue's timeline known to have reached
-    /// `timeline`, as the completion waiter read it: no driver query (a host
-    /// kernel call) unless work completes on the late timeline. The answer
-    /// may lag the GPU, never lead it.
+    /// `timeline`, as the completion waiter read it. A stalled waiter
+    /// checks the next fence without blocking. The answer may lag the GPU,
+    /// never lead it.
     pub fn poll_reached(&mut self, timeline: u64) -> Result<u64> {
         let result = self.poll_inner(Some(timeline), false);
         if result == Err(Error::DeviceLost) {
@@ -1972,17 +1999,28 @@ impl<B: Backend, C: Compiler> Device<B, C> {
         }
         let lost = |error: &Error| *error == Error::DeviceLost;
         let timeline = match known {
-            // A value that shows no progress may hide a loss, which only the
-            // driver's answer says.
-            Some(timeline)
-                if skip_stalled_query || (!self.late_in_flight() && timeline > self.completed) =>
-            {
+            Some(mut timeline) => {
+                // A stalled waiter may also mean the device was lost.
+                // Probe the oldest outstanding point. If the host withdraws
+                // a fence wait before Linux takes it, the result is a timeout.
+                // A withdrawn counter query would be a fatal driver error.
+                if !skip_stalled_query
+                    && timeline <= self.completed
+                    && let Some(next) = self
+                        .queue
+                        .in_flight
+                        .iter()
+                        .find(|flight| flight.track == Track::Timeline)
+                    && self.backend.wait_semaphore(self.timeline, next.serial, 0)?
+                {
+                    timeline = next.serial;
+                }
                 if timeline != 0 {
                     self.backend.timeline_passed(self.timeline, timeline);
                 }
                 timeline
             }
-            _ => {
+            None => {
                 let timeline = self.backend.semaphore_value(self.timeline);
                 timeline.inspect_err(|error| self.lost |= lost(error))?
             }

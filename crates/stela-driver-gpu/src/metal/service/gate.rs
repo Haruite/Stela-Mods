@@ -181,7 +181,8 @@ impl<B: Backend, C: Compiler> Service<B, C> {
     }
 
     /// [`Self::signaled`] with the device's timeline known to have reached
-    /// `timeline`, as the completion waiter read it: no driver query.
+    /// `timeline`, as the completion waiter read it. A stale value still
+    /// lets the device probe for a lost queue.
     pub fn signaled_reached(&mut self, timeline: u64) -> bool {
         self.signaled_through(Some(timeline))
     }

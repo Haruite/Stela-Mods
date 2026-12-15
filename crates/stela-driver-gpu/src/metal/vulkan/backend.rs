@@ -463,6 +463,13 @@ pub trait Backend {
     /// Waits until `semaphore` reaches `value` or `timeout` nanoseconds pass.
     fn wait_semaphore(&mut self, semaphore: Semaphore, value: u64, timeout: u64) -> Result<bool>;
 
+    /// Whether the next submission also initializes resources created or
+    /// reused since the previous submission. These operations use memory
+    /// even when none of the submitted commands names the resource.
+    fn has_pending_initialization(&self) -> bool {
+        false
+    }
+
     /// Records each segment into a command buffer and submits them in
     /// order. A segment's sparse binds wait for everything submitted before
     /// it, and its commands wait for the binds.

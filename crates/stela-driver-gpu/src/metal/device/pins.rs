@@ -22,6 +22,9 @@
 //! ([`Queue::reaches_memory`](super::queue::Queue::reaches_memory)): such
 //! work completes on its own, so this keeps no memory past work already
 //! running, while another connection's held work still keeps none of it.
+//! An implicit clear, fill or layout transition queued before the release
+//! can still ride the next backend submission. That submission also pins
+//! the memory and prevents reuse until it completes.
 use alloc::{sync::Arc, vec::Vec};
 
 /// The connections whose command buffers may read a released object.

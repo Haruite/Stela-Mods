@@ -695,22 +695,20 @@ fn poll_paths_cost() {
     std::println!("poll ns per call: published={published} turn={turn}");
 }
 
-/// A look after the waiter's reading takes that reading, with no driver
-/// query; a reading that shows nothing new still asks the driver, which is
-/// how a loss is noticed.
+/// A fresh waiter reading saves a driver call. A stale reading still
+/// probes the next fence to detect a lost device.
 #[test]
 fn a_look_takes_the_waiters_reading_instead_of_asking_the_driver() {
     let shared = SharedService::new(service(), HOST);
     let connection = connect(&mut shared.try_turn().unwrap());
     commit_shared(&shared, connection);
     complete(&shared);
-    // A driver query would answer a loss.
-    shared
-        .try_turn()
-        .unwrap()
-        .device()
-        .backend()
-        .semaphore_error = Some(crate::metal::error::Error::DeviceLost);
+    {
+        let mut turn = shared.try_turn().unwrap();
+        let backend = turn.device().backend();
+        backend.semaphore_error = Some(crate::metal::error::Error::DeviceLost);
+        backend.wait_error = Some(crate::metal::error::Error::DeviceLost);
+    }
     shared.completed_through(0, 1);
     shared.interrupted();
     {
@@ -721,10 +719,14 @@ fn a_look_takes_the_waiters_reading_instead_of_asking_the_driver() {
     // Work outstanding, and a reading that shows nothing new.
     commit_shared(&shared, connection);
     shared.interrupted();
+    let mut turn = shared.try_turn().unwrap();
+    assert!(turn.device().is_lost());
+    let backend = turn.device().backend();
     assert!(
-        shared.try_turn().unwrap().device().is_lost(),
-        "nothing new: the driver was asked"
+        backend.wait_error.is_none(),
+        "the fence probe detected the loss"
     );
+    assert!(backend.semaphore_error.is_some(), "no counter query");
 }
 
 #[test]

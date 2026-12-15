@@ -692,13 +692,18 @@ impl AirCompiler {
 
     /// Ends a call: what it lent or adopted may be evicted again.
     pub fn end_call(&mut self) {
+        self.finish_turn(false);
+    }
+
+    /// A pending call will replay its pipeline creation with the same NIR.
+    pub(crate) fn finish_turn(&mut self, pending: bool) {
         self.deferring = false;
         self.reflecting = None;
         self.stitching = None;
         self.listed = None;
         self.waiting.job = None;
         if let Some(nir) = self.nir.as_mut() {
-            nir.unpin();
+            nir.unpin(pending);
         }
         self.release_doomed();
     }
@@ -718,7 +723,8 @@ impl AirCompiler {
     /// earlier boot kept that were decoded instead, compilations the service
     /// ran, cache hits and misses, stored NIR deserialized of what the store
     /// held (its reflections counted with it), calls that compiled outside
-    /// the lock, the cache, evicted compilations of this boot deserialized
+    /// the lock, the cache, large jobs consumed/received when present,
+    /// evicted compilations of this boot deserialized
     /// again, and compilations of a key the service had compiled before this
     /// boot.
     pub fn report(&self) -> String {
@@ -732,10 +738,16 @@ impl AirCompiler {
                     nir.evictions,
                 )
             });
+        let large = match &self.nir {
+            Some(nir) if nir.large_jobs != 0 => {
+                alloc::format!(" large_nir={}/{}", nir.large_consumed, nir.large_jobs)
+            }
+            _ => String::new(),
+        };
         alloc::format!(
             "GPU COMPILER reflected={} reflections={} reflections_restored={} nir_hits={hits} \
              nir_misses={misses} compiled={} restored={}/{} deferred={} nir={entries}/{}M \
-             evicted={evicted} recalled={} recompiled={}",
+             evicted={evicted}{large} recalled={} recompiled={}",
             self.reflected,
             self.reflections.as_ref().map_or(0, ReflectionCache::len),
             self.reflections_restored,

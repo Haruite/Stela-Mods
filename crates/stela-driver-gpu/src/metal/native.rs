@@ -3461,6 +3461,14 @@ impl Backend for NativeBackend {
         }
     }
 
+    fn has_pending_initialization(&self) -> bool {
+        let pending = &self.zeroing.pending;
+        !self.new_images.is_empty()
+            || !pending.images.is_empty()
+            || !pending.buffers.is_empty()
+            || !pending.fills.is_empty()
+    }
+
     fn submit(&mut self, segments: &[Segment]) -> Result<()> {
         let started = (self.ticks)();
         // The device's completion poll frees what it finds complete

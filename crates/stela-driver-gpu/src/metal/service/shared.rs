@@ -520,8 +520,8 @@ impl<B: Backend, C: Compiler> Turn<'_, B, C> {
         let mut completed = false;
         // The waiter read the timeline as it woke, in Linux: its value spares
         // the driver query, a host kernel call that waits for the boot
-        // processor. A value that shows nothing new still asks the driver,
-        // which notices a loss.
+        // processor. A value that shows nothing new still probes the next
+        // fence, so a device loss wakes the guest even on a stalled queue.
         let waited = waited_value(&self.0.waited, &self.0.timeline);
         // The marker can prove more earlier submissions complete without
         // entering Linux. The marked submission still needs its timeline.
@@ -1948,7 +1948,7 @@ impl<B: Backend + Send, C: Compiler + Send + 'static> GateService for SharedServ
             }
         }
         if let Some(compiler) = air(turn.device().compiler_mut()) {
-            compiler.end_call();
+            compiler.finish_turn(status == Status::Pending);
         }
         if served.is_ok()
             && operation == Operation::Poll.raw()
